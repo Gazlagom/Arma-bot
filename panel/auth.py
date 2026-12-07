@@ -30,13 +30,14 @@ PERMISSIONS = {
     "audit": "manager",
     "users": "owner",
     "discord": "owner",
+    # Restarting the Discord bot on its own, without server power.
+    "restart_bot": "owner",
     "website": "owner",
     "game_admins": "owner",
     "sus": "owner",
     "mortar": "owner",
     "box": "owner",
     "cards": "owner",
-    "rotations": "owner",
     "mods": "owner",
     "arsenal": "owner",
     "vehicles": "owner",
@@ -65,7 +66,6 @@ GRANTS = (
     ("power", "Start, stop and restart servers"),
     ("box", "See the Box dashboard and the bot's data"),
     ("cards", "Change the server cards' pictures and words"),
-    ("rotations", "Save and order rotations (game setups loaded at each game over)"),
     ("website", "Edit the public website"),
     ("game_admins", "Make players admin in game (through AMP)"),
     ("sus", "Change the Sus check settings"),
@@ -79,6 +79,7 @@ GRANTS = (
     ("console", "Box console: run commands on the machine"),
     ("delete_servers", "Delete whole servers in the Server manager"),
     ("discord", "Every Discord page"),
+    ("restart_bot", "Restart the Discord bot"),
 )
 
 # What the Server manager can give one person on one server only, ticked per
