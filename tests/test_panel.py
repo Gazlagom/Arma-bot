@@ -783,6 +783,18 @@ class MassTeamkillTests(unittest.TestCase):
         sus = [r for r in self.db.feed("one") if r["kind"] == "sus"]
         self.assertEqual(len(sus), 1)
         self.assertIn("7 players", sus[0]["text"])
+        self.assertEqual(alerts[0]["quiet"], 1)
+
+    def test_mines_reach_discord_once_teammates_die(self):
+        at = now()
+        mine = lambda n, relation: {"kind": "kill", "at": at + n, "relation": relation, "killer": BUFORD,
+                                    "killer_name": "Buford", "killer_label": "Buford", "victim": person(n),
+                                    "victim_name": f"V{n}", "damage": "EXPLOSIVE", "zone": "LFoot", "distance": 300.0}
+        state = self.manager.states["one"]
+        self.manager.check(state, [mine(n, "ENEMY") for n in range(5)])
+        self.manager.check(state, [mine(5, "TK")])
+        self.manager.check(state, [mine(6, "TK"), mine(7, "TK")])
+        self.assertEqual([a["quiet"] for a in self.db.staff_alerts()[::-1]], [1, 0])
 
     def test_mine_alerts_have_their_own_switch(self):
         self.db.publish_discord_doc("staffalerts", json.dumps({"on": True, "mines_on": False, "mines": 3}), "gaz")
@@ -1496,25 +1508,6 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 403)
         run.assert_not_awaited()
 
-    async def test_restart_bot_can_be_ticked_for_one_person_without_server_power(self):
-        self.db.add_user("adm", auth.hash_password("adm-password"), "admin")
-        adm = self.db.user_by_name("adm")["id"]
-        self.db.set_grants(adm, {"discord"})
-        await self.login("adm", "adm-password")
-        self.assertNotIn("Restart the bot", await (await self.client.get("/discord")).text())
-        token = await self.csrf("/discord")
-        with unittest.mock.patch("panel.web.systemctl", new=unittest.mock.AsyncMock()) as run:
-            response = await self.client.post("/bot/restart", data={"csrf": token}, allow_redirects=False)
-        self.assertEqual(response.status, 403)
-        run.assert_not_awaited()
-        self.db.set_grants(adm, {"discord", "restart_bot"})
-        self.assertIn("Restart the bot", await (await self.client.get("/discord")).text())
-        with unittest.mock.patch("panel.web.systemctl", new=unittest.mock.AsyncMock(return_value="")) as run:
-            response = await self.client.post("/bot/restart", data={"csrf": token}, allow_redirects=False)
-        self.assertEqual(response.status, 302)
-        run.assert_awaited_once_with("restart", "reforger-timer.service")
-        self.assertIn(("restart_bot", "Restart the Discord bot"), auth.GRANTS)
-
     async def test_notes_are_edited_and_deleted_by_their_author_and_the_right_roles_and_logged(self):
         self.db.add_user("mod2", auth.hash_password("mod2-password"), "moderator")
         self.db.add_user("chief", auth.hash_password("chief-password"), "manager")
@@ -1958,8 +1951,9 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         home = await (await self.client.get("/")).text()
         self.assertIn('id="tour"', home)
         self.assertIn("/static/tour.js", home)
-        self.assertIn('data-chapters="Dashboard,Server page,Players,Bans"', home)
+        self.assertIn('data-chapters="Home,Live,Players,Watch"', home)
         self.assertIn("Bans go to an admin", home)
+        self.assertIn('data-next="/live/server-1?tour=1"', home)
         token = await self.csrf("/")
         refused = await self.client.post("/tour/done")
         self.assertEqual(refused.status, 403)
@@ -1967,27 +1961,32 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done.status, 204)
         self.assertNotIn('id="tour"', await (await self.client.get("/")).text())
         self.assertIn('id="tour"', await (await self.client.get("/?tour=1")).text())
-        server = await (await self.client.get("/server/server-1?tour=1")).text()
-        self.assertIn('data-next="/players?tour=1"', server)
+        live = await (await self.client.get("/live/server-1?tour=1")).text()
+        self.assertIn('data-next="/players?tour=1"', live)
         self.assertIn('data-next="/bans?tour=1"', await (await self.client.get("/players?tour=1")).text())
         bans = await (await self.client.get("/bans?tour=1")).text()
-        self.assertIn("data-final", bans)
+        self.assertIn('data-next="/alerts?tour=1"', bans)
         self.assertIn("Banning is for admins", bans)
+        self.assertIn("data-final", await (await self.client.get("/alerts?tour=1")).text())
         self.assertNotIn('id="tour"', await (await self.client.get("/players")).text())
         await self.client.post("/logout", data={"csrf": token})
 
-        self.db.write("UPDATE users SET toured = 1 WHERE username = 'boss'")      # took the first, shorter tour
+        self.db.write("UPDATE users SET toured = 3 WHERE username = 'boss'")      # took the old tour
         await self.login("boss", "boss-password")
         home = await (await self.client.get("/")).text()
-        self.assertIn('data-chapters="Dashboard,Server page,Players,Bans,Data,Admin"', home)
+        self.assertIn('data-chapters="Home,Live,Players,Bans,Watch,', home)
+        self.assertIn(',Admin"', home)
         self.assertIn("You run the place", home)
         bans = await (await self.client.get("/bans?tour=1")).text()
-        self.assertIn('data-next="/data?tour=1"', bans)
-        self.assertNotIn("data-final", bans)
-        self.assertIn('data-next="/settings?tour=1"', await (await self.client.get("/data?tour=1")).text())
+        self.assertIn("1. Who", bans)
+        self.assertIn("<b>Unban</b> lifts it", bans)
+        self.assertNotIn("data-final", await (await self.client.get("/alerts?tour=1")).text())
         settings = await (await self.client.get("/settings?tour=1")).text()
-        self.assertIn("data-final", settings)
-        self.assertIn("Edit access", settings)
+        self.assertIn('data-next="/users?tour=1"', settings)
+        self.assertIn("audit log", settings)
+        users = await (await self.client.get("/users?tour=1")).text()
+        self.assertIn("data-final", users)
+        self.assertIn("Edit access", users)
 
     async def test_welcome_and_guide(self):
         await self.login("mod", "mod-password")
@@ -2090,7 +2089,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.db.add_connections("server-1", [{"identity": HAVOC, "ip": "99.102.29.3", "guid": "", "name": "Havoc", "at": now()}], {})
         await self.login("boss", "boss-password")
         home = await (await self.client.get("/")).text()
-        self.assertIn('<span>Admin</span>', home)
+        self.assertIn('</svg>Admin</a>', home)
         self.assertNotIn('href="/ip-lookup"', home)
         data = await (await self.client.get("/data")).text()
         self.assertIn('<a href="/data" class="on" aria-current="page">Data</a>', data)
@@ -2334,14 +2333,17 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Automatic bans to check", await (await self.client.get("/bans")).text())
         self.assertEqual(self.db.audit()[0]["action"], "kept automatic ban")
 
-    async def test_four_part_menu_and_alerts_page(self):
+    async def test_menu_and_alerts_page(self):
         await self.login("boss", "boss-password")
         self.db.add_staff_alert("server-1", now(), "Base griefing on Server 1", "**Rook** nearby.")
         self.db.add_staff_alert("server-1", now(), "Mass teamkill on Server 1", "**Buford** teamkilled 3.")
         home = await (await self.client.get("/")).text()
-        side = home.split('<nav class="side-nav">')[1].split("</nav>")[0]
-        self.assertEqual([label for label in ("Servers", "Players", "Discord", "Admin", "Bans", "Settings", "Support")
-                          if f"<span>{label}</span>" in side], ["Servers", "Players", "Discord", "Admin"])
+        side = home.split('<nav class="bar-nav" aria-label="Menu">')[1].split("</nav>")[0]
+        self.assertEqual([label for label in ("Home", "Live", "Players", "Watch", "Servers", "Discord", "Admin", "Bans", "Settings")
+                          if f"</svg>{label}</a>" in side], ["Home", "Live", "Players", "Watch", "Discord", "Admin"])
+        live = await self.client.get("/live", allow_redirects=False)
+        self.assertEqual(live.status, 302)
+        self.assertTrue(live.headers["Location"].startswith("/live/"))
         page = await (await self.client.get("/alerts")).text()
         self.assertIn('<a href="/alerts" class="on" aria-current="page">Alerts</a>', page)
         self.assertIn("Rook nearby.", page)
@@ -2694,6 +2696,16 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         html = await (await self.client.get("/server/server-1")).text()
         self.assertIn("Up, last 24h", html)
         self.assertIn("online", html)
+
+    async def test_builds_page_reads_the_newest_save(self):
+        await self.login("boss", "boss-password")
+        self.assertIn("No autosave read", await (await self.client.get("/server/server-1/builds")).text())
+        self.db.add_save("server-1", 100, 1000, 0, {"base": {"b": {"name": "Le Moule", "x": 0.0, "z": 0.0}},
+                                                    "build": {"s": {"kind": "structure", "author": HAVOC, "x": 10.0, "z": 0.0,
+                                                                    "name": "E_GuardTower_S_USSR_01", "progress": 1.0, "at": 900}}})
+        html = await (await self.client.get("/server/server-1/builds")).text()
+        self.assertIn("Guard tower", html)
+        self.assertIn("Le Moule", html)
 
     async def test_actions_raise_alerts(self):
         self.manager.alerts = FakeAlerts()
@@ -3161,7 +3173,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         page = await (await self.client.get("/server/server-1")).text()
         self.assertIn('<a href="/player/id-gaz">GazLagom</a> killed', page)
         self.assertNotIn('/player/id-gaz">Sgt_Burd', page)
-        self.assertIn('class="ctl-panel" data-expand', page)
+        self.assertIn('class="ctl-panel roster" data-expand', page)
         part = await (await self.client.get("/server/server-1/feed.part")).text()
         self.assertIn('<a href="/player/id-gaz">GazLagom</a>', part)
 

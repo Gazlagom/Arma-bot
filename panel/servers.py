@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -18,6 +19,10 @@ from .alerts import Alerts
 from .connections import LogReader
 from .db import PanelDB, now
 from .rcon import RconClient, RconError, RconReply
+
+# Set while a person's button press is being handled, so a test copy can tell their
+# kicks and bans from the ones the panel makes by itself.
+BY_PERSON = contextvars.ContextVar("by_person", default=False)
 from bot.discord import welcome_doc
 from bot.discord.ban_roles import length_text
 from .suspicion import DEFAULTS, Detector, check_settings
@@ -143,6 +148,10 @@ class ServerState:
     # Autosave check alerts already sent this game, and the vehicles wrecked at their own main base.
     save_game: int = 0
     save_alerted: set = field(default_factory=set)
+    # How often each "Discord the second time" finding was seen this game.
+    save_seen: Counter = field(default_factory=Counter)
+    # AP mine layers already posted to Discord this game.
+    mine_loud: set = field(default_factory=set)
     home_wrecks: list = field(default_factory=list)
     evasion_alerted: dict = field(default_factory=dict)
     # Players on now whose ban evasion check has run this time they're on.
@@ -183,7 +192,7 @@ class ServerManager:
                  alerts: Alerts | None = None):
         self.config = config
         self.db = db
-        self.alerts = alerts or Alerts(config.discord_webhook)
+        self.alerts = alerts or Alerts("" if config.test_copy else config.discord_webhook)
         self.client_factory = client_factory
         self.sampler = sampler
         self.settle = memory.SETTLE_SECONDS
@@ -215,15 +224,17 @@ class ServerManager:
             self._tasks.append(asyncio.create_task(self._watch_amp()))
 
     def _start_state(self, state: ServerState):
+        # A server added while someone's request runs still watches as the panel, not as them.
+        own = contextvars.Context()
         tasks = self._state_tasks.setdefault(state.config.id, [])
         if state.config.configured:
-            tasks.append(asyncio.create_task(self._run(state)))
+            tasks.append(own.run(asyncio.create_task, self._run(state)))
         else:
             state.error = ("RCON is not set up in this server's serverconfig.json" if state.config.amp_instance
                            else "RCON is not set up in panel.local.json")
         if state.config.log_dir:
-            tasks.append(asyncio.create_task(self._watch_logs(state)))
-            tasks.append(asyncio.create_task(self._watch_loadouts(state)))
+            tasks.append(own.run(asyncio.create_task, self._watch_logs(state)))
+            tasks.append(own.run(asyncio.create_task, self._watch_loadouts(state)))
         self._tasks.extend(tasks)
 
     def add_server(self, config: ServerConfig) -> ServerState:
@@ -516,11 +527,12 @@ class ServerManager:
             self.save_checks(state, game, last["saved"], found[1], before, snapshot)
 
     def save_checks(self, state: ServerState, game: int, was: int, saved: int, before: dict, after: dict):
-        """The exploit checks over two autosaves in a row. Each finding goes to the staff channel and the
-        live feed once a game; none of them kicks or bans."""
+        """The exploit checks over two autosaves in a row. Each finding goes to the live feed and the Watch page
+        once a game; whether it also goes to Discord depends on its route (save_checks.route). None of them kicks
+        or bans."""
         settings = self.staff_alert_settings()
         if state.save_game != game:
-            state.save_game, state.save_alerted, state.home_wrecks = game, set(), []
+            state.save_game, state.save_alerted, state.home_wrecks, state.save_seen = game, set(), [], Counter()
         kills = Counter(k for at, k, kind, _ in state.kill_log if was - 30 <= at <= saved + 30)
         roadkills = Counter(k for at, k, kind, damage in state.kill_log
                             if kind == "teamkill" and damage == "COLLISION" and at >= game)
@@ -532,12 +544,20 @@ class ServerManager:
         found = save_checks.run(before, after, saved - was, settings, name, kills,
                                 self.db.game_vehicles(state.config.id, game) if settings["vehicle_on"] else {},
                                 roadkills, state.home_wrecks)
-        for title, once, text in found:
+        for title, once, text, way in found:
             if once in state.save_alerted:
                 continue
-            state.save_alerted.add(once)
-            self.db.add_staff_alert(state.config.id, saved, f"{title} on {state.config.name}", text)
-            self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
+            quiet = way == "panel"
+            if way == "repeat":
+                state.save_seen[once] += 1
+                quiet = state.save_seen[once] < 2
+                if not quiet:
+                    text += " Second time this game."
+            if way != "repeat" or not quiet:
+                state.save_alerted.add(once)
+            self.db.add_staff_alert(state.config.id, saved, f"{title} on {state.config.name}", text, quiet=quiet)
+            if state.save_seen[once] < 2 or way != "repeat":
+                self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
 
     @staticmethod
     def spawn_kit(person, character_prefab, names):
@@ -697,14 +717,23 @@ class ServerManager:
         if state.detector.game != before:
             # The tallies start again each game, so last game's running lines mustn't swallow this game's first flag.
             state.running.clear()
+            state.mine_loud.clear()
         actions = []
         for flag in flags + state.detector.flush(now()):
             self.suspicious(state, flag)
             if not flag.get("mines") or now() - flag["at"] >= 900:
                 continue
-            if flag.get("first") and settings["mines_on"]:
+            if not settings["mines_on"]:
+                continue
+            # Mining the enemy is fair play: Discord hears about it once they've killed enough teammates,
+            # the Watch page gets the first flag either way.
+            key = flag["key"][1]
+            loud = state.detector.mines.get(key, {}).get("tk", 0) >= settings.get("mines_discord_tk", 2)
+            if flag.get("first") or (loud and key not in state.mine_loud):
+                if loud:
+                    state.mine_loud.add(key)
                 self.db.add_staff_alert(state.config.id, flag["at"], f"AP mine spam on {state.config.name}",
-                                        flag["text"].replace(flag["name"], f"**{flag['name']}**", 1))
+                                        flag["text"].replace(flag["name"], f"**{flag['name']}**", 1), quiet=not loud)
         # The alert counts every mine kill, so staff see who's laying loads of them. The automatic kick
         # and ban count only teammates killed, since mining the enemy is fair play.
         for event in events:
@@ -1020,6 +1049,8 @@ class ServerManager:
             raise RconError("unknown server")
         if not (state.online and state.client):
             raise RconError(state.error or "server is offline")
+        if self.config.test_copy and text != state.config.commands["players"] and not BY_PERSON.get():
+            raise RconError("this is the test copy, which leaves automatic kicks and bans to the real panel")
         try:
             return await state.client.command(text)
         except RconReply:

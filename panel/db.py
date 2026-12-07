@@ -12,7 +12,7 @@ FEED_SHOWS = {"joins": ("join", "leave", "side"), "kills": ("kill", "teamkill"),
 MARKED_KINDS = ("join", "leave", "side", "kill", "teamkill")
 
 # Columns added after their table first shipped: older databases get them on start.
-ADDED_COLUMNS = (("server_samples", "sock_drops", "REAL"), ("bans", "reviewed_by", "TEXT"), ("bans", "reviewed_at", "INTEGER"),
+ADDED_COLUMNS = (("staff_alerts", "quiet", "INTEGER NOT NULL DEFAULT 0"), ("server_samples", "sock_drops", "REAL"), ("bans", "reviewed_by", "TEXT"), ("bans", "reviewed_at", "INTEGER"),
                  *(("server_samples", c, "INTEGER") for c in ("side_us", "side_ussr", "side_fia")), ("notes", "edited_by", "TEXT"), ("notes", "edited_at", "INTEGER"), ("warnings", "used_ban", "INTEGER"), ("warnings", "edited_by", "TEXT"), ("warnings", "edited_at", "INTEGER"), ("users", "toured", "INTEGER NOT NULL DEFAULT 0"), ("users", "manage_toured", "INTEGER NOT NULL DEFAULT 0"),
                  *(("kills", c, "REAL") for c in ("victim_x", "victim_y", "killer_x", "killer_y")),
                  *(("box_samples", c, "REAL") for c in ("disk_pct", "disk_read", "disk_write", "temp", "conntrack",
@@ -1058,9 +1058,10 @@ class PanelDB:
 
     # alerts the bot posts to the staff channel
 
-    def add_staff_alert(self, server, at, title, text) -> int:
-        return self.write("INSERT INTO staff_alerts (server, at, title, text, created) VALUES (?, ?, ?, ?, ?)",
-                          server, at, title, text, now())
+    def add_staff_alert(self, server, at, title, text, quiet=False) -> int:
+        """quiet: kept for the panel's Watch page, not posted in Discord."""
+        return self.write("INSERT INTO staff_alerts (server, at, title, text, created, quiet) VALUES (?, ?, ?, ?, ?, ?)",
+                          server, at, title, text, now(), int(quiet))
 
     def prune_staff_alerts(self, days=90):
         self.write("DELETE FROM staff_alerts WHERE created < ?", now() - days * 86400)
@@ -1409,6 +1410,16 @@ class PanelDB:
         return self.all(
             "SELECT i.* FROM incidents i JOIN incident_players ip ON ip.incident = i.id"
             " WHERE ip.identity = ? ORDER BY i.at DESC LIMIT ?", identity, limit)
+
+    def incidents_since(self, since, limit=500):
+        rows = self.all("SELECT * FROM incidents WHERE at >= ? ORDER BY at DESC LIMIT ?", since, limit)
+        on = {}
+        for r in self.all("SELECT ip.* FROM incident_players ip JOIN incidents i ON i.id = ip.incident WHERE i.at >= ?", since):
+            on.setdefault(r["incident"], []).append(r)
+        return [{**r, "players": on.get(r["id"], [])} for r in rows]
+
+    def staff_alerts_since(self, since, limit=1000):
+        return self.all("SELECT * FROM staff_alerts WHERE at >= ? ORDER BY at DESC, id DESC LIMIT ?", since, limit)
 
     def incident_counts(self, since):
         return {r["identity"]: r["times"] for r in self.all(

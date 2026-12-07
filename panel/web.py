@@ -27,7 +27,7 @@ from bot.mortar.solution import OUT_OF_RANGE, apply_wind, bearing, parse_grid, p
 from bot.mortar.wind import Wind
 
 from bot.ranks.rank_rules import RANKS, SECONDS_PER_XP, XP_PER_TEAMKILL
-from . import archive, attacks, auth, ballistics, campaign_save, console, files, investigate, joiners, loadouts, maptiles, memory, mobs, monitor, netcheck, outliers, save_world, site, steamage, whois, workshop, xlsx
+from . import archive, attacks, auth, ballistics, builds, campaign_save, console, files, inbox, investigate, joiners, loadouts, maptiles, memory, mobs, monitor, netcheck, outliers, save_world, site, steamage, whois, workshop, xlsx
 from .amp import GAME_NODE, MAX_ADMINS, Amp, AmpError, instance_name as amp_instance_name, parse_ids
 from .alerts import GOLD, GREEN, RED
 from .config import PanelConfig
@@ -38,7 +38,7 @@ from .reasons import BAN_REASONS, KICK_REASONS, options as reason_options, with_
 from .rcon import RconError
 from .battlemetrics import BanSync
 from .suspicion import DAMAGE, DEFAULTS as SUS_DEFAULTS, LIMITS as SUS_LIMITS, body_part, check_settings as check_sus
-from .servers import (ATTACK_LOGINS, ATTACK_WINDOW, UNREACHABLE_AFTER, RconError, ServerManager, clean, systemctl,
+from .servers import (BY_PERSON, ATTACK_LOGINS, ATTACK_WINDOW, UNREACHABLE_AFTER, RconError, ServerManager, clean, systemctl,
                       valid_identity)
 
 log = logging.getLogger("panel.web")
@@ -148,9 +148,9 @@ def _until(value):
 
 
 # The first-login tour starts on the dashboard and walks on through these pages.
-TOUR_PAGES = ("dashboard.html", "server.html", "players.html", "bans.html", "data.html", "settings.html")
+TOUR_PAGES = ("dashboard.html", "live.html", "server.html", "players.html", "bans.html", "alerts.html", "discord_home.html", "settings.html", "users.html")
 # Raise this when the tour changes enough that everyone should see it once more.
-TOUR_VERSION = 2
+TOUR_VERSION = 4
 # The same for the Server manager walkthrough; people who saw an older one get it once more.
 MANAGE_TOUR_VERSION = 2
 
@@ -167,9 +167,12 @@ def render(request, template, **context):
         can=(lambda perm: bool(user) and allowed(request, perm)),
         can_on=(lambda perm, server: bool(user) and allowed_on(request, perm, server)),
         can_manage=bool(user) and manager_servers(request) != set(),
+        manage_list=lambda: [n for n in files.instances(request.app[FILES_ROOT])
+                             if manager_servers(request) is None or n in manager_servers(request)],
         is_owner=bool(user) and named(request),
         servers=request.app[CONFIG].servers,
-        nav_servers=[{"id": st.config.id, "name": st.config.name, "online": st.online, "map": st.query.get("map") or ""}
+        nav_servers=[{"id": st.config.id, "name": st.config.name, "online": st.online, "map": st.query.get("map") or "",
+                      "count": len(st.players) if st.online else 0}
                      for st in request.app[MANAGER].states.values()],
         path=request.path,
         flashes=request.app[FLASH].pop(user["id"], []) if user and not template.startswith("_") else [],
@@ -368,7 +371,13 @@ async def session(request, handler):
             raise web.HTTPForbidden(text="This form expired. Go back, reload the page and try again.")
     if user["must_change"] and request.path not in ("/account", "/logout"):
         raise web.HTTPFound("/account")
-    return await handler(request)
+    if request.method != "POST":
+        return await handler(request)
+    pressed = BY_PERSON.set(True)
+    try:
+        return await handler(request)
+    finally:
+        BY_PERSON.reset(pressed)
 
 
 # login
@@ -386,14 +395,14 @@ async def login(request):
     db, throttle = request.app[DB], request.app[THROTTLE]
     if throttle.blocked(username):
         db.log(username or "?", "login blocked", detail=client_ip(request), ok=False)
-        return render(request, "login.html", error="Too many wrong passwords. Try again in 15 minutes.")
+        return render(request, "login.html", error="Too many wrong passwords. Try again in 15 minutes.", username=username)
     row = db.user_by_name(username)
     good = auth.check_password(password, row["password_hash"] if row else auth.DUMMY_HASH)
     if not row or not good or row["disabled"]:
         throttle.failed(username)
         db.log(username or "?", "login failed", detail=client_ip(request), ok=False)
         db.add_attempts([{"at": now(), "ip": client_ip(request), "source": "Panel", "user": (username or "")[:64]}])
-        return render(request, "login.html", error="Wrong username or password.")
+        return render(request, "login.html", error="Wrong username or password.", username=username)
     throttle.cleared(username)
     token = auth.start_session(db, row["id"])
     db.log(row["username"], "login", detail=client_ip(request))
@@ -497,25 +506,26 @@ def first_instance(request):
 
 
 GUIDE = [
-    ("getting-started", "Getting started", "Logging in, finding your way round, roles and your password.", None),
-    ("server-manager", "The Server manager", "Running servers from the panel: power, console, settings, mods, files and new servers.", None),
-    ("dashboard", "The dashboard", "Every server's card, the server panel, its live map, players and charts.", None),
-    ("servers", "A server's own page", "Power buttons, the summary bars and the tabs.", None),
-    ("live-feed", "The live feed and kill map", "Everything happening in game as it happens, and how to filter it.", None),
-    ("cheaters", "Spotting cheaters", "What the Sus flags mean, unusual players, and what to do about one.", None),
-    ("players", "Looking players up", "Searching, player pages, alt accounts and notes.", None),
-    ("kicking", "Kicking", "Getting someone off a server for now.", None),
-    ("banning", "Banning", "Bans on every server, IP bans and unbanning.", None),
-    ("history", "Past games", "Pulling up any day's games, and downloading or uploading logs.", None),
-    ("health", "Health and memory", "Uptime, crashes, the Monitor, and when a server needs a restart.", None),
-    ("discord", "Discord", "What gets posted for staff, teamkill alerts, and linked accounts.", None),
-    ("data", "Data", "The audit log, the Box dashboard, login attacks and IP lookups.", ("audit", "box", "ips")),
-    ("settings", "Settings", "Server cards and their pictures, and the Sus check settings.", ("cards", "sus")),
-    ("discord-messages", "Discord messages", "Every Discord page: what the bot posts, where, and staff alerts.", "discord"),
-    ("discord-tutorial", "Discord tutorial", "Every Discord page step by step, with pictures. Also as a PDF.", "discord"),
-    ("website", "The website", "The public site: its words, servers and rules.", "website"),
-    ("game-admins", "In-game admins", "Making players admin in game on each server, through AMP.", "game_admins"),
-    ("admins", "Admin accounts", "Making accounts, roles, and choosing what each person can do.", "users"),
+    ("Start here", "getting-started", "Getting started", "Logging in, the menu, the top bar, roles and your password.", None),
+    ("Home", "dashboard", "Home", "Every server on one screen, and what each card tells you.", None),
+    ("Live", "live-feed", "Live: map and feed", "Who's on, every kill on the map, and the feed as it happens.", None),
+    ("Live", "servers", "A server's page", "Power buttons, the summary and the tabs.", None),
+    ("Live", "history", "Past games", "Pulling up any day's games, and downloading or uploading logs.", None),
+    ("Live", "health", "Health and lag", "Uptime, crashes, memory, the Monitor, and when to restart.", None),
+    ("Players", "players", "Looking players up", "Searching, a player's page, notes, warnings and alt accounts.", None),
+    ("Players", "kicking", "Kicking", "Getting someone off a server for now.", None),
+    ("Players", "banning", "Banning", "Bans on every server, IP bans, changing and lifting them.", None),
+    ("Watch", "watch", "Watch", "The inbox: every alert, joined up per player.", None),
+    ("Watch", "cheaters", "Spotting cheaters", "What each flag means, unusual players, and what to do about one.", None),
+    ("Servers", "server-manager", "The Server manager", "Running servers from the panel: power, console, settings, mods, files and new servers.", None),
+    ("Discord", "discord", "Discord", "What gets posted for staff, teamkill alerts, and linked accounts.", None),
+    ("Discord", "discord-messages", "Discord messages", "Every Discord page: what the bot posts, where, and staff alerts.", "discord"),
+    ("Discord", "discord-tutorial", "Discord tutorial", "Every Discord page step by step, with pictures. Also as a PDF.", "discord"),
+    ("Admin", "settings", "Settings", "Server cards and their pictures, and the Sus check settings.", ("cards", "sus")),
+    ("Admin", "data", "Data", "The audit log, the Box dashboard, login attacks and IP lookups.", ("audit", "box", "ips")),
+    ("Admin", "website", "The website", "The public site: its words, servers and rules.", "website"),
+    ("Admin", "game-admins", "In-game admins", "Making players admin in game on each server, through AMP.", "game_admins"),
+    ("Admin", "admins", "Admin accounts", "Making accounts, roles, and choosing what each person can do.", "users"),
 ]
 GUIDE_SHOTS = HERE / "static" / "guide"
 
@@ -523,7 +533,15 @@ GUIDE_SHOTS = HERE / "static" / "guide"
 def guide_pages(request):
     def may(need):
         return need is None or any(allowed(request, n) for n in ((need,) if isinstance(need, str) else need))
-    return [{"slug": slug, "title": title, "summary": summary} for slug, title, summary, need in GUIDE if may(need)]
+    return [{"section": section, "slug": slug, "title": title, "summary": summary}
+            for section, slug, title, summary, need in GUIDE if may(need)]
+
+
+def guide_sections(pages):
+    sections = {}
+    for p in pages:
+        sections.setdefault(p["section"], []).append(p)
+    return list(sections.items())
 
 
 def phone_shots():
@@ -531,7 +549,8 @@ def phone_shots():
 
 
 async def guide(request):
-    return render(request, "guide.html", pages=guide_pages(request))
+    pages = guide_pages(request)
+    return render(request, "guide.html", pages=pages, sections=guide_sections(pages), slugs={p["slug"] for p in pages})
 
 
 async def guide_page(request):
@@ -541,7 +560,8 @@ async def guide_page(request):
     if slug not in slugs:
         raise web.HTTPNotFound(text="No such guide page.")
     at = slugs.index(slug)
-    return render(request, f"guide/{slug}.html", pages=pages, page=pages[at], number=at + 1, phone_shots=phone_shots(),
+    return render(request, f"guide/{slug}.html", pages=pages, sections=guide_sections(pages), page=pages[at], number=at + 1,
+                  phone_shots=phone_shots(), slugs=set(slugs),
                   prev=pages[at - 1] if at else None, next=pages[at + 1] if at + 1 < len(pages) else None)
 
 
@@ -560,6 +580,20 @@ async def server_page(request):
                   health=health_data(db, state), alts=alt_flags(request, state), save=save_view(state, db),
                   played=played(request, [p["identity"] for p in state.players]), amp=bool(request.app[AMP]),
                   gb=GB, csp=MAP_CSP, feed=overview["live_feed"], **overview, **history(request, state))
+
+
+async def live_page(request):
+    """Live: one server's map full size, with who's on and the live feed beside it (under it on a phone)."""
+    server_id = request.match_info.get("id")
+    if not server_id:
+        states = list(request.app[MANAGER].states.values())
+        if not states:
+            raise web.HTTPFound("/")
+        busiest = max(states, key=lambda st: (st.online, len(st.players)))
+        raise web.HTTPFound(f"/live/{busiest.config.id}")
+    state = server_or_404(request, server_id)
+    overview = server_overview(request, state)
+    return render(request, "live.html", s=server_view(state), csp=MAP_CSP, **overview)
 
 
 def history(request, state):
@@ -1063,6 +1097,24 @@ def monitor_problems(box, server, state):
     return found
 
 
+async def builds_page(request):
+    state = server_or_404(request, request.match_info["id"])
+    db = request.app[DB]
+    last = db.last_save_point(state.config.id)
+    show = request.query.get("side", "")
+    show = show if show in builds.SIDES else ""
+    online = {p["identity"]: p["name"] for p in state.players if p.get("identity")}
+
+    def name_of(identity):
+        if identity in online:
+            return online[identity]
+        known = db.player(identity)
+        return known["name"] if known else identity[:8]
+    found = builds.summary(db.save_state(state.config.id, last["game"]), name_of, show) if last else None
+    return render(request, "builds.html", s=server_view(state), found=found, show=show, sides=builds.SIDES,
+                  saved=last["saved"] if last else None, online=online)
+
+
 async def monitor_page(request):
     state = server_or_404(request, request.match_info["id"])
     key = request.query.get("range", "6h")
@@ -1166,21 +1218,53 @@ ALERT_GROUPS = (("all", "All", ()), ("teamkills", "Teamkills", ("Mass teamkill",
 ALERTS_SHOWN = 300
 
 
+WATCH_PERIODS = (("1", "24 hours"), ("7", "7 days"), ("30", "30 days"))
+WATCH_EXTRA = (("incidents", "Incidents"), ("aim", "Stand-out numbers"))
+AIM_DAYS = 30
+
+
 async def alerts_page(request):
     show = request.query.get("show", "all")
-    starts = dict((key, prefixes) for key, _, prefixes in ALERT_GROUPS).get(show)
-    if starts is None:
-        show, starts = "all", ()
+    kinds = [(key, label) for key, label, _ in ALERT_GROUPS] + list(WATCH_EXTRA)
+    if show not in dict(kinds):
+        show = "all"
+    period = request.query.get("days", "7")
+    if period not in dict(WATCH_PERIODS):
+        period = "7"
+    since = now() - int(period) * 86400
+    db, manager = request.app[DB], request.app[MANAGER]
     names = {s.id: s.name for s in request.app[CONFIG].servers}
-    rows = []
-    for r in request.app[DB].staff_alerts(limit=ALERTS_SHOWN * 4 if starts else ALERTS_SHOWN):
-        if starts and not r["title"].startswith(starts):
-            continue
-        kind, _, where = r["title"].partition(" on ")
-        rows.append({"at": r["at"], "kind": kind, "text": r["text"],
-                     "server_name": names.get(r["server"]) or where})
-    return render(request, "alerts.html", alerts=rows[:ALERTS_SHOWN], show=show,
-                  groups=[(key, label) for key, label, _ in ALERT_GROUPS])
+    staff = manager.staff_ids()
+    known = {}
+
+    def resolve(name):
+        if name not in known:
+            hit = db.by_name(name)
+            known[name] = hit[0]["identity"] if hit else None
+        return known[name]
+
+    aim_since = now() - AIM_DAYS * 86400
+    unusual, _ = await read_apart(request, lambda db: outliers.unusual(db.player_totals(aim_since),
+                                                                       db.incident_counts(aim_since)))
+    cases, loose = inbox.build(db.staff_alerts_since(since), db.incidents_since(since),
+                               [u for u in unusual if u["identity"] not in staff], resolve, ALERT_GROUPS, names,
+                               dict(kinds) | {"other": "Other"})
+    online = {p["identity"]: {"id": st.config.id, "name": st.config.name} for st in manager.states.values()
+              if st.online for p in st.players if p.get("identity")}
+    for c in cases:
+        c["ban"] = db.active_ban(c["identity"])
+        c["warned"] = bool(db.open_warning(c["identity"]))
+        c["staff"] = c["identity"] in staff
+        c["online"] = online.get(c["identity"])
+    counts = {key: sum(1 for c in cases if key in c["kinds"]) + sum(1 for a in loose if a["kind"] == key)
+              for key, _ in kinds}
+    if show != "all":
+        cases = [c for c in cases if show in c["kinds"]]
+        loose = [a for a in loose if a["kind"] == show]
+    cases.sort(key=lambda c: (bool(c["ban"]), c["staff"], not c["online"], -c["latest"]))
+    return render(request, "alerts.html", cases=cases, loose=loose[:ALERTS_SHOWN], show=show, kinds=kinds,
+                  counts=counts, periods=WATCH_PERIODS, period=period, aim_days=AIM_DAYS, metrics=outliers.METRICS,
+                  open_cases=sum(1 for c in cases if not c["ban"] and not c["staff"]))
 
 
 async def feed_part(request):
@@ -1286,8 +1370,8 @@ async def bans_page(request):
     q = clean(request.query.get("q", ""), 64).lower()
     source = request.query.get("from", "")
     on_bm = db.bm_sources()
-    found = []
-    for b in db.bans(include_old=show_old):
+    found, active = [], db.bans()
+    for b in (db.bans(include_old=True) if show_old else active):
         made_on_bm = on_bm.get(b["id"]) == "battlemetrics"
         if (source == "bm" and not made_on_bm) or (source == "panel" and made_on_bm):
             continue
@@ -1307,7 +1391,8 @@ async def bans_page(request):
     return render(request, "bans.html", bans=rows, show_old=show_old, durations=DURATIONS, ban_units=BAN_UNITS,
                   prefill=prefill, error="", bm=sync.status if sync else None, q=q, source=source,
                   page=page, pages=pages, total=len(found), keep=keep, synced_on=bool(on_bm),
-                  to_review=db.auto_bans_to_review())
+                  to_review=db.auto_bans_to_review(), active=active,
+                  today=sum(b["created_at"] >= now() - 86400 for b in active), now=now())
 
 
 async def keep_ban(request):
@@ -1504,7 +1589,11 @@ async def players_page(request):
     if q:
         seen = {r["identity"] for r in rows}
         rows += [dict(r, last_seen=0, last_server="") for r in request.app[STATS].search(q) if r["identity"] not in seen]
-    return render(request, "players.html", q=q, rows=rows, played=played(request, [r["identity"] for r in rows]))
+    db, states = request.app[DB], request.app[MANAGER].states.values()
+    online = {p["identity"]: st.config.name for st in states if st.online for p in st.players if p.get("identity")}
+    banned = {b["identity"] for b in db.bans()}
+    return render(request, "players.html", q=q, rows=rows, played=played(request, [r["identity"] for r in rows]),
+                  online=online, banned=banned, seen=db.one("SELECT COUNT(*) FROM players")[0])
 
 
 KILL_LOGS = (("tk_by", "Teamkills they did"), ("tk_on", "Who teamkilled them"), ("all", "All their kills and deaths"))
@@ -1656,19 +1745,26 @@ async def player_page(request):
     kits = db.loadouts(identity)
     for kit in kits:
         kit["items"] = loadouts.grouped(json.loads(kit["loadout"]))
+    notes, incidents, names = db.notes(identity), db.incidents_for(identity), db.player_names(identity)
+    timeline = sorted(
+        [(n["created_at"], "note", n) for n in notes] + [(w["created_at"], "warning", w) for w in warnings]
+        + [(b["created_at"], "ban", b) for b in bans] + [(i["at"], "incident", i) for i in incidents]
+        + [(n["last_seen"], "name", n) for n in names[1:]],
+        key=lambda e: e[0], reverse=True)
     return render(request, "player.html", identity=identity, player=db.player(identity), combat=fight,
+                  timeline=timeline,
                   loadouts=kits, loadout_total=sum(k["times"] for k in kits),
                   average=combat_average(db),
                   stats=stats, stats_here=oyb.available, linked_via=linked_via,
                   ips=db.ips(identity) if allowed(request, "ips") else [],
                   banned_ips=db.banned_ips() if allowed(request, "ips") else set(),
                   alts=alts if allowed(request, "ips") else [],
-                  names=db.player_names(identity), notes=db.notes(identity), warnings=warnings,
+                  names=names, notes=notes, warnings=warnings,
                   warn_manage={w["id"] for w in warnings if may_manage_warning(request, w)}, bans=bans,
                   platform=platform,
                   same_steam=db.same_steam((platform or {"steam_id": ""})["steam_id"], identity)
                   if allowed(request, "ips") else [],
-                  incidents=db.incidents_for(identity), kills=kill_log(request, identity),
+                  incidents=incidents, kills=kill_log(request, identity),
                   kill_logs=KILL_LOGS, kill_periods=KILL_PERIODS,
                   active=db.active_ban(identity), durations=DURATIONS,
                   staff=identity in db.staff_ids(), config_staff=identity in request.app[MANAGER].config_admins())
@@ -2206,17 +2302,17 @@ async def control_power(request):
         raise web.HTTPFound(back)
     try:
         state, instance = await amp_instance_for(request, request.match_info["id"])
-        await request.app[AMP].power(instance, action)
+        run_job(request, instance["InstanceName"], action.capitalize(),
+                lambda step: power_work(request.app, instance, action, step), audit_as=f"{action} through AMP")
     except AmpError as exc:
         audit(request, f"{action} through AMP", request.match_info["id"], detail=str(exc), ok=False)
         flash(request, f"That didn't work: {exc}", "error")
         raise web.HTTPFound(back)
-    audit(request, f"{action} through AMP", state.config.id)
     alert(request, f"{CONTROL_ACTIONS[action]} {state.config.name}", "From the panel.",
           colour=RED if action == "stop" else GOLD)
-    flash(request, f"{CONTROL_ACTIONS[action]} {state.config.name}. AMP takes a minute or two.")
+    flash(request, f"{CONTROL_ACTIONS[action]} {state.config.name}. AMP takes a minute or two; "
+          "the Server manager shows how it's going.")
     raise web.HTTPFound(back)
-
 
 # The log's hit zones, drawn as nine parts of a body and summed into four groups.
 BODY_PARTS = {"head": ("Head",), "neck": ("Neck",), "chest": ("Chest",), "abdomen": ("Abdomen",), "hips": ("Hips",),
@@ -2312,6 +2408,7 @@ async def control_kills(request):
                               "kills": [{
         "at": r["at"], "teamkill": r["kind"] == "teamkill", "ai": not r["killer"],
         "killer": r["killer_name"] or "", "killer_id": r["killer"], "victim": r["victim_name"], "victim_id": r["victim"],
+        "killer_side": state.sides.get(r["killer"]), "victim_side": state.sides.get(r["victim"]),
         "how": DAMAGE.get(r["damage"], (r["damage"] or "").lower()),
         "distance": round(r["distance"]) if r["distance"] else None, "zone": r["zone"] or None,
         "from": [r["killer_x"], r["killer_y"]] if r["killer_x"] is not None else None,
@@ -2840,9 +2937,9 @@ def file_url(inst, rel=""):
     return "/files/" + inst + ("/" + quote(rel) if rel else "")
 
 
-AMP_STATES = {0: "Stopped", 5: "Getting ready", 7: "Configuring", 10: "Starting", 20: "Running", 30: "Restarting",
+AMP_STATES = {-1: "Unknown", 0: "Stopped", 5: "Getting ready", 7: "Configuring", 10: "Starting", 20: "Running", 30: "Restarting",
               40: "Stopping", 45: "Going to sleep", 50: "Asleep", 60: "Waiting", 70: "Installing", 75: "Updating",
-              80: "Waiting for input", 100: "Failed", 200: "Suspended", 250: "Maintenance"}
+              80: "Waiting for input", 100: "Failed", 200: "Suspended", 250: "Maintenance", 999: "Unknown"}
 MANAGE_TABS = (("overview", "Overview", "power"), ("console", "Console", "files"), ("settings", "Settings", "amp_settings"),
                ("mods", "Mods", "mods"), ("arsenal", "Arsenal", "arsenal"), ("vehicles", "Vehicles", "vehicles"),
                ("announcements", "Announcements", "announcements"), ("files", "Files", "files"))
@@ -2876,7 +2973,7 @@ def manage_card(request, root, name, amp_info, panel_states):
             "mods": len(files.parse_mods(settings.get("mods", ""))), "admins": len(parse_ids(settings.get("admins", ""))),
             "max": settings.get("$MaxUsers", ""), "players": len(live.players) if live and live.online else None,
             "map": (live.query.get("map") if live and live.online else "") or "",
-            "panel_id": live.config.id if live else "",
+            "panel_id": live.config.id if live else "", "job": job_view(request.app[JOBS].get(name)),
             "home": next((tab["url"] for tab in manage_tabs(request, name, "")), f"/manage/{name}")}
 
 
@@ -2899,8 +2996,11 @@ async def manage_index(request):
                if only is None or name in only]
     totals = {"running": sum(1 for f in folders if f["game"]), "players": sum(f["players"] or 0 for f in folders),
               "memory": sum(f["game"]["memory"] for f in folders if f["game"])}
+    listed = {f["name"] for f in folders}
+    gone = [(name, job_view(job)) for name, job in request.app[JOBS].items()
+            if name not in listed and (only is None or name in only) and (not job["done"] or now() - job["at"] < 3600)]
     return render(request, "manage_index.html", folders=folders, root=root, has_amp=bool(request.app[AMP]),
-                  totals=totals, setups=sorted(request.app[SETUPS].items(), key=lambda item: -item[1]["at"]))
+                  totals=totals, setups=sorted(request.app[SETUPS].items(), key=lambda item: -item[1]["at"]), gone=gone)
 
 
 SETUPS = web.AppKey("setups", dict)
@@ -3038,6 +3138,97 @@ async def manage_create(request):
 SETUP_TASKS = web.AppKey("setup_tasks", set)
 BUSY_STATES = (5, 7, 10, 70, 75)
 
+# Power buttons and other slow AMP jobs run here, not while the page waits: AMP can take
+# minutes, and a browser or the proxy in front of the panel gives up long before that.
+JOBS = web.AppKey("jobs", dict)
+JOB_TASKS = web.AppKey("job_tasks", set)
+RUNNING, STOPPED, FAILED = 20, 0, 100
+WATCH_PAUSE = 3
+
+
+def job_busy(app, inst):
+    job = app[JOBS].get(inst)
+    return job if job and not job["done"] else None
+
+
+def run_job(request, inst, label, work, audit_as=None):
+    """work(step) runs in the background; step(text) is what the pages show meanwhile.
+    Its result (or why it failed) stays on the server's pages and in the audit log."""
+    busy = job_busy(request.app, inst)
+    if busy:
+        raise AmpError(f"{inst} is still busy with {busy['label'].lower()} ({busy['step']}). Wait for that to finish.")
+    job = {"label": label, "step": "Asking AMP", "done": False, "error": "", "at": now(), "started": now(),
+           "by": request[USER]["username"]}
+    request.app[JOBS][inst] = job
+
+    def step(text):
+        job.update(step=text, at=now())
+
+    async def go():
+        try:
+            result = await work(step)
+            job.update(done=True, step=result or "Done", at=now())
+            audit(request, audit_as or label.lower(), inst, detail=job["step"])
+        except (AmpError, files.FileError, OSError) as exc:
+            job.update(done=True, error=str(exc), step="Didn't finish", at=now())
+            audit(request, audit_as or label.lower(), inst, detail=str(exc), ok=False)
+        except Exception as exc:
+            log.exception("%s on %s failed", label, inst)
+            job.update(done=True, error=f"The panel hit a problem: {exc}", step="Didn't finish", at=now())
+            audit(request, audit_as or label.lower(), inst, detail=str(exc), ok=False)
+
+    task = asyncio.create_task(go())
+    request.app[JOB_TASKS].add(task)
+    task.add_done_callback(request.app[JOB_TASKS].discard)
+    return job
+
+
+async def watch_state(amp, instance, want, step, doing, limit=600, pause=None, after_busy=False):
+    """Read AMP's state until it's one of want, saying each new state as it goes.
+    after_busy waits for a busy state first (an update that hasn't begun yet looks done)."""
+    pause = WATCH_PAUSE if pause is None else pause
+    seen, was_busy = None, not after_busy
+    for _ in range(max(1, int(limit / max(pause, 0.5)))):
+        await asyncio.sleep(pause)
+        try:
+            state = (await amp.status(instance)).get("State")
+        except AmpError:
+            step(f"{doing}: waiting for AMP to answer")
+            continue
+        if state != seen:
+            seen = state
+            step(f"{doing}: {AMP_STATES.get(state, f'state {state}')}")
+        if state in BUSY_STATES or state in (30, 40):
+            was_busy = True
+        if state == FAILED:
+            raise AmpError("AMP says the game server failed. Its Console shows why.")
+        if state in want and was_busy:
+            return state
+    raise AmpError(f"Still {AMP_STATES.get(seen, 'not answering').lower()} after {limit // 60} minutes. "
+                   "Check its Console, or AMP itself.")
+
+
+async def power_work(app, instance, action, step):
+    amp = app[AMP]
+    step({"start": "Asking AMP to start it", "stop": "Asking AMP to stop it", "restart": "Asking AMP to restart it",
+          "update": "Asking AMP to update the game"}[action])
+    await amp.power(instance, action, step=step)
+    if action == "stop":
+        await watch_state(amp, instance, (STOPPED,), step, "Stopping", limit=240)
+        return "Stopped"
+    if action == "update":
+        await watch_state(amp, instance, (STOPPED, RUNNING), step, "Updating", limit=3600, after_busy=True)
+        return "Updated"
+    await watch_state(amp, instance, (RUNNING,), step, "Starting" if action == "start" else "Restarting", limit=900)
+    return "Running"
+
+
+def job_view(job):
+    if not job:
+        return None
+    return {"label": job["label"], "step": job["step"], "done": job["done"], "error": job["error"], "by": job["by"],
+            "seconds": int(job["at"] - job["started"]) if job["done"] else int(now() - job["started"])}
+
 
 async def finish_setup(app, name, settings, start, pause=5, patience=600, download=3600, quick_stop=False):
     """Wait for the new instance to answer, give it its settings, wait out the game
@@ -3086,7 +3277,7 @@ async def finish_setup(app, name, settings, start, pause=5, patience=600, downlo
 
 async def manage_delete(request):
     """Delete a whole server, carefully: named accounts only, its name typed out,
-    stopped first and backed up before AMP removes it."""
+    stopped first and backed up before AMP removes it. Runs in the background."""
     require_on(request, "delete_servers")
     inst = request.match_info["inst"]
     base, _ = server_folder(request)
@@ -3098,27 +3289,33 @@ async def manage_delete(request):
     if not request.app[AMP]:
         flash(request, "The panel has no AMP login yet, so it can't delete servers.", "error")
         raise web.HTTPFound(back)
-    try:
+    amp = request.app[AMP]
+
+    async def work(step):
         if files.amp_running(base):
-            await request.app[AMP].instance_power(inst, "stop")
+            step("Stopping it")
+            await amp.instance_power(inst, "stop")
             for _ in range(60):
-                await asyncio.sleep(1)
+                await asyncio.sleep(min(1, WATCH_PAUSE))
                 if not files.amp_running(base):
                     break
             else:
                 raise AmpError(f"{inst} didn't stop within a minute, so it wasn't deleted.")
+        step("Backing up its settings, saves and logs")
         saved, size = await asyncio.to_thread(files.backup, request.app[FILES_ROOT], base)
         audit(request, "backed up server", inst, detail=f"{saved} ({size // 1024 // 1024} MB)")
-        await request.app[AMP].delete_instance(inst)
-    except (AmpError, OSError) as exc:
-        audit(request, "delete server", inst, detail=str(exc), ok=False)
-        flash(request, f"{inst} wasn't deleted: {exc}", "error")
-        raise web.HTTPFound(back)
-    audit(request, "delete server", inst, detail=f"backup {saved}")
-    alert(request, f"Server deleted: {inst}", f"By {request[USER]['username']}. Backup: {saved}", colour=RED)
-    flash(request, f"Deleted {inst}. A backup of its settings, saves and logs is at {saved}.")
-    raise web.HTTPFound("/manage")
+        step("Deleting it in AMP")
+        await amp.delete_instance(inst)
+        alert(request, f"Server deleted: {inst}", f"By {request[USER]['username']}. Backup: {saved}", colour=RED)
+        return f"Deleted. A backup of its settings, saves and logs is at {saved}."
 
+    try:
+        run_job(request, inst, "Delete", work, audit_as="delete server")
+    except AmpError as exc:
+        flash(request, str(exc), "error")
+        raise web.HTTPFound(back)
+    flash(request, f"Deleting {inst}. Its progress shows below.")
+    raise web.HTTPFound("/manage")
 
 async def manage_newgame(request):
     """A new game on one server: stop it, put its save aside (kept, not deleted) and start it again."""
@@ -3132,36 +3329,39 @@ async def manage_newgame(request):
     if files.save_folder(base) is None:
         flash(request, f"{inst} has no save, so it's already on a new game.")
         raise web.HTTPFound(back)
-    was_running = files.amp_running(base)
-    try:
+    amp = request.app[AMP]
+
+    async def work(step):
+        was_running = files.amp_running(base)
         if was_running:
-            await request.app[AMP].instance_power(inst, "stop")
+            step("Stopping it")
+            await amp.instance_power(inst, "stop")
             for _ in range(90):
-                await asyncio.sleep(1)
+                await asyncio.sleep(min(1, WATCH_PAUSE))
                 if not files.amp_running(base):
                     break
             else:
                 raise AmpError(f"{inst} didn't stop within 90 seconds, so its save was left alone.")
+        step("Putting the old save aside")
         kept = await asyncio.to_thread(files.new_game, request.app[FILES_ROOT], base)
-    except (AmpError, OSError) as exc:
-        audit(request, "new game", inst, detail=str(exc), ok=False)
-        flash(request, f"{inst} wasn't reset: {exc}", "error")
-        raise web.HTTPFound(back)
-    problem = ""
-    manager = request.app[MANAGER]
-    state = next((st for st in manager.states.values()
-                  if (st.config.amp_instance or amp_instance_name(st.config.log_dir)) == inst), None)
-    if was_running:
+        alert(request, f"New game: {inst}", f"By {request[USER]['username']}. The old save is kept at {kept}.", colour=GOLD)
+        if not was_running:
+            return f"On a new game. The old save is kept at {kept}."
+        step("Starting it again")
         try:
-            await request.app[AMP].instance_power(inst, "start")
+            await amp.instance_power(inst, "start")
         except AmpError as exc:
-            problem = f" It didn't start again ({exc}). Start it from here."
-    audit(request, "new game", inst, detail=f"old save kept at {kept}", ok=not problem)
-    alert(request, f"New game: {inst}", f"By {request[USER]['username']}. The old save is kept at {kept}.", colour=GOLD)
-    flash(request, f"{inst} is on a new game. Its old save is kept at {kept}." + problem,
-          "error" if problem else "ok")
-    raise web.HTTPFound(back)
+            raise AmpError(f"It's on a new game (old save kept at {kept}) but didn't start again: {exc}. "
+                           "Start it from here.") from None
+        return f"On a new game and starting. The old save is kept at {kept}."
 
+    try:
+        run_job(request, inst, "New game", work)
+    except AmpError as exc:
+        flash(request, str(exc), "error")
+        raise web.HTTPFound(back)
+    flash(request, f"Starting a new game on {inst}. Its progress shows here.")
+    raise web.HTTPFound(back)
 
 async def manage_overview(request):
     require_on(request, "power")
@@ -3177,26 +3377,44 @@ async def manage_overview(request):
     return render(request, "manage_overview.html", inst=inst, running=running, error=error, metrics=metrics,
                   state=AMP_STATES.get(status.get("State"), "Unknown") if status else "", uptime=status.get("Uptime", ""),
                   has_amp=bool(request.app[AMP]), can_delete=allowed_on(request, "delete_servers", inst),
-                  tabs=manage_tabs(request, inst, "overview"))
+                  job=job_view(request.app[JOBS].get(inst)), tabs=manage_tabs(request, inst, "overview"))
 
 
 async def manage_power(request):
-    """The game server's own power buttons, through that server's AMP."""
+    """The game server's own power buttons, through that server's AMP, in the background."""
     require_on(request, "power")
     inst, action = request.match_info["inst"], request.match_info["action"]
     server_folder(request)
     if action not in ("start", "stop", "restart", "update"):
         raise web.HTTPNotFound()
     try:
-        await request.app[AMP].power(await amp_instance(request, inst), action)
+        instance = await amp_instance(request, inst)
+        run_job(request, inst, {"start": "Start", "stop": "Stop", "restart": "Restart", "update": "Update"}[action],
+                lambda step: power_work(request.app, instance, action, step), audit_as=f"{action} through AMP")
     except AmpError as exc:
         audit(request, f"{action} through AMP", inst, detail=str(exc), ok=False)
         flash(request, str(exc), "error")
         raise web.HTTPFound(f"/manage/{inst}")
-    audit(request, f"{action} through AMP", inst)
     flash(request, {"start": "Starting", "stop": "Stopping", "restart": "Restarting", "update": "Updating"}[action]
-          + f" {inst}'s game server.")
+          + f" {inst}. Its progress shows here; you can leave this page.")
     raise web.HTTPFound(f"/manage/{inst}")
+
+
+async def manage_status(request):
+    """What the Overview page checks every few seconds: AMP's state and any job running."""
+    require_on(request, "power")
+    inst = request.match_info["inst"]
+    base, _ = server_folder(request)
+    running, state, uptime = files.amp_running(base), None, ""
+    if running and request.app[AMP]:
+        try:
+            status = await request.app[AMP].status(await amp_instance(request, inst))
+            state, uptime = status.get("State"), status.get("Uptime", "")
+        except AmpError:
+            pass
+    return web.json_response({"running": running, "state": AMP_STATES.get(state, "") if state is not None else "",
+                              "uptime": uptime, "job": job_view(request.app[JOBS].get(inst))},
+                             headers={"Cache-Control": "no-store"})
 
 
 async def manage_console(request):
@@ -4438,24 +4656,41 @@ async def arsenal_change(request):
 
 
 async def instance_power(request):
-    """Start or stop a whole AMP instance from the panel."""
+    """Start or stop a whole AMP instance from the panel, in the background."""
     require_on(request, "power")
     inst, action = request.match_info["inst"], request.match_info["action"]
-    server_folder(request)
+    base, _ = server_folder(request)
     if action not in ("start", "stop"):
         raise web.HTTPNotFound()
+    referer = request.headers.get("Referer", "")
+    back = referer if "/manage" in referer else "/manage"
+    amp = request.app[AMP]
+
+    async def work(step):
+        step("Asking AMP to " + ("switch it on" if action == "start" else "switch it off"))
+        await amp.instance_power(inst, action)
+        for _ in range(60):
+            await asyncio.sleep(WATCH_PAUSE)
+            if action == "stop" and not files.amp_running(base):
+                return "AMP is off"
+            if action == "start":
+                try:
+                    await amp.status(await amp_instance(request, inst))
+                    return "AMP is on. Press Start to run the game server."
+                except AmpError:
+                    step("Waiting for its AMP to answer")
+        raise AmpError(f"{inst}'s AMP didn't {'answer' if action == 'start' else 'stop'} within two minutes. Check AMP.")
+
     try:
-        if not request.app[AMP]:
+        if not amp:
             raise AmpError("The panel has no AMP login yet. A manager adds it under Settings → AMP login.")
-        await request.app[AMP].instance_power(inst, action)
+        run_job(request, inst, "Start AMP" if action == "start" else "Stop AMP", work, audit_as=f"{action} AMP instance")
     except AmpError as exc:
         audit(request, f"{action} AMP instance", inst, detail=str(exc), ok=False)
         flash(request, str(exc), "error")
-        raise web.HTTPFound(request.headers.get("Referer", "/manage") if "/manage" in request.headers.get("Referer", "") else "/manage")
-    audit(request, f"{action} AMP instance", inst)
-    flash(request, f"{'Starting' if action == 'start' else 'Stopping'} {inst}'s AMP. Give it a few seconds, then reload.")
-    raise web.HTTPFound(request.headers.get("Referer", "/manage") if "/manage" in request.headers.get("Referer", "") else "/manage")
-
+        raise web.HTTPFound(back)
+    flash(request, f"{'Starting' if action == 'start' else 'Stopping'} {inst}'s AMP. Its progress shows on its card.")
+    raise web.HTTPFound(back)
 
 async def network_page(request):
     require(request, "box")
@@ -4580,8 +4815,7 @@ BOT_UNIT = "reforger-timer.service"
 
 
 async def restart_bot(request):
-    if not (allowed(request, "restart_bot") or allowed(request, "power")):
-        raise web.HTTPForbidden(text="You do not have permission for that.")
+    require(request, "power")
     try:
         await systemctl("restart", BOT_UNIT)
     except (RconError, OSError) as exc:
@@ -4660,7 +4894,8 @@ def discord_context(key, **extra):
             "text_ids": text_ids, "channel_settings": welcome_doc.CHANNEL_SETTINGS,
             "page_channels": welcome_doc.PAGE_CHANNELS,
             "role_settings": welcome_doc.ROLE_SETTINGS,
-            "auto_lengths": [(s, length_text(s) if s else "Permanent") for s in welcome_doc.AUTO_BAN_LENGTHS]}
+            "auto_lengths": [(s, length_text(s) if s else "Permanent") for s in welcome_doc.AUTO_BAN_LENGTHS],
+            "discord_ways": welcome_doc.DISCORD_WAYS}
     return {**base, **extra}
 
 
@@ -5065,12 +5300,14 @@ def create_app(config: PanelConfig, db: PanelDB | None = None, manager: ServerMa
     app[CONSOLE] = {}
     app[SETUPS] = {}
     app[SETUP_TASKS] = set()
+    app[JOBS] = {}
+    app[JOB_TASKS] = set()
     app[RESTARTS] = {}
     app[SITE_LIVE] = {}
     app[FILES_ROOT] = files.instances_root(config.servers)
     app[PICTURES] = Path(config.database).resolve().parent / "server-pictures"
     app[BM] = BanSync(app[DB], config.battlemetrics_token, config.battlemetrics_ban_list) \
-        if config.battlemetrics_token else None
+        if config.battlemetrics_token and not config.test_copy else None
     app[AMP] = Amp(**config.amp) if config.amp else None
 
     async def amp_power(state, action):
@@ -5087,9 +5324,10 @@ def create_app(config: PanelConfig, db: PanelDB | None = None, manager: ServerMa
     app[MANAGER].instances_root = app[FILES_ROOT]
     env = jinja2.Environment(loader=jinja2.FileSystemLoader(HERE / "templates"),
                              autoescape=True, trim_blocks=True, lstrip_blocks=True)
-    env.filters.update(axis=_axis, rolename=lambda role: auth.ROLE_NAMES.get(role, role), ts=_ts, ago=_ago, clock=_clock, hms=_hms, until=_until, span=_span, gb=memory.gb,
+    env.filters.update(axis=_axis, rolename=lambda role: auth.ROLE_NAMES.get(role, role), tone=lambda name: sum(map(ord, name.lower())) % 6, ts=_ts, ago=_ago, clock=_clock, hms=_hms, until=_until, span=_span, gb=memory.gb,
                        part=lambda zone: body_part(zone) if zone else "", filesize=_filesize)
-    env.globals.update(ban_reasons=reason_options(BAN_REASONS), kick_reasons=reason_options(KICK_REASONS))
+    env.globals.update(ban_reasons=reason_options(BAN_REASONS), kick_reasons=reason_options(KICK_REASONS),
+                       test_copy=config.test_copy)
     app[JINJA] = env
     app[WORKSHOP] = workshop.Workshop()
 
@@ -5100,7 +5338,7 @@ def create_app(config: PanelConfig, db: PanelDB | None = None, manager: ServerMa
                 app[BM].start()
             if heights.load() is None:
                 asyncio.get_running_loop().run_in_executor(None, heights.ensure)
-            if network_tuned(app[DB]):
+            if network_tuned(app[DB]) and not config.test_copy:
                 # A reboot clears the send queue length; nothing in it disturbs the link.
                 asyncio.get_running_loop().run_in_executor(None, apply_network_tune)
             yield
@@ -5123,9 +5361,12 @@ def create_app(config: PanelConfig, db: PanelDB | None = None, manager: ServerMa
     app.router.add_get("/guide/{page}", guide_page)
     app.router.add_get("/api/status", status_api)
     app.router.add_get("/server/{id}", server_page)
+    app.router.add_get("/live", live_page)
+    app.router.add_get("/live/{id}", live_page)
     app.router.add_get("/server/{id}/players.part", players_part)
     app.router.add_get("/server/{id}/memory.part", memory_part)
     app.router.add_get("/server/{id}/monitor", monitor_page)
+    app.router.add_get("/server/{id}/builds", builds_page)
     app.router.add_get("/server/{id}/feed.part", feed_part)
     app.router.add_get("/server/{id}/joiners.part", joiners_part)
     app.router.add_get("/server/{id}/summary.part", summary_part)
@@ -5204,6 +5445,7 @@ def create_app(config: PanelConfig, db: PanelDB | None = None, manager: ServerMa
     app.router.add_get("/manage/{inst}", manage_overview)
     app.router.add_post("/manage/{inst}/delete", manage_delete)
     app.router.add_post("/manage/{inst}/power/{action}", manage_power)
+    app.router.add_get("/manage/{inst}/status.json", manage_status)
     app.router.add_post("/manage/{inst}/newgame", manage_newgame)
     app.router.add_route("GET", "/manage/{inst}/console", manage_console)
     app.router.add_get("/manage/{inst}/console.txt", manage_console)
