@@ -9,6 +9,7 @@ function startTour(box) {
   const chapters = box.dataset.chapters.split(",");
   const target = (step) => {
     const selector = (phone.matches && step.dataset.phoneTarget) || step.dataset.target;
+    if (step.dataset.open) document.querySelectorAll(step.dataset.open).forEach((d) => { d.open = true; });
     if (!selector) return null;
     const el = document.querySelector(selector);
     return el && el.getClientRects().length ? el : undefined;
@@ -93,7 +94,7 @@ function startTour(box) {
     card.querySelector(".tour-skip").hidden = "final" in step.dataset;
     next.textContent = "splash" in step.dataset ? "Show me round"
       : "final" in step.dataset ? "Finish"
-      : step.dataset.next ? `Next: ${chapters[chapter + 1] || "next page"} →`
+      : step.dataset.next ? `Next: ${step.dataset.nextLabel || chapters[chapter + 1] || "next page"} →`
       : at === steps.length - 1 ? "Done" : "Next";
     const el = target(step);
     if (el) el.scrollIntoView({ block: "center", behavior: "instant" });

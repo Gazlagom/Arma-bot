@@ -149,7 +149,8 @@ document.addEventListener("click", (event) => {
 function showTab(name) {
   const panels = document.querySelectorAll("[data-tab-panel]");
   if (!panels.length) return;
-  if (![...panels].some((panel) => panel.dataset.tabPanel === name)) name = panels[0].dataset.tabPanel;
+  const link = document.querySelector(`[data-tab="${CSS.escape(name)}"]`);
+  if (![...panels].some((panel) => panel.dataset.tabPanel === name) || (link && !link.offsetParent)) name = panels[0].dataset.tabPanel;
   for (const panel of panels) panel.hidden = panel.dataset.tabPanel !== name;
   for (const tab of document.querySelectorAll("[data-tab]")) tab.classList.toggle("on", tab.dataset.tab === name);
 }
@@ -195,9 +196,10 @@ for (const input of document.querySelectorAll("[data-player-search]")) {
         name.textContent = m.name;
         const detail = document.createElement("span");
         detail.className = "muted";
-        detail.textContent = [m.online ? "on " + m.online : m.seen && "seen " + m.seen,
-          m.aka.length && "also " + m.aka.join(", "), m.identity.slice(0, 8) + "…"].filter(Boolean).join(" · ");
+        detail.textContent = [m.matched && "went by " + m.matched, m.online ? "on " + m.online : m.seen && "seen " + m.seen,
+          !m.matched && m.aka.length && "also " + m.aka.join(", "), m.identity.slice(0, 8) + "…"].filter(Boolean).join(" · ");
         li.append(name, " ", detail);
+        if (m.close) { const tag = document.createElement("span"); tag.className = "pill"; tag.textContent = "Close match"; li.append(" ", tag); }
         if (m.online) li.classList.add("online");
         if (m.banned) { const tag = document.createElement("span"); tag.className = "pill down"; tag.textContent = "Banned"; li.append(" ", tag); }
         li.addEventListener("mousedown", (event) => { event.preventDefault(); pick(li); });
@@ -206,11 +208,12 @@ for (const input of document.querySelectorAll("[data-player-search]")) {
       if (!matches.length) {
         const li = document.createElement("li");
         li.className = "muted empty";
-        li.textContent = "Nobody by that name has been seen on the servers.";
+        li.textContent = "Nobody close to that name has been seen on the servers. Try part of it, or paste their identity ID.";
         list.append(li);
       }
-      active = -1;
       list.hidden = false;
+      // The best match is ready to take with Enter.
+      highlight(matches.length ? 0 : -1);
     }, 150);
   });
 
@@ -291,4 +294,44 @@ document.addEventListener("click", (event) => {
   for (const open of document.querySelectorAll(".top-pop[open]")) {
     if (!open.contains(event.target)) open.removeAttribute("open");
   }
+});
+
+for (const toggle of document.querySelectorAll("[data-show-password]")) {
+  const input = toggle.parentElement.querySelector("input");
+  toggle.addEventListener("click", () => {
+    const show = input.type === "password";
+    input.type = show ? "text" : "password";
+    toggle.textContent = show ? "Hide" : "Show";
+    toggle.setAttribute("aria-pressed", String(show));
+    toggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    input.focus();
+  });
+}
+
+for (const input of document.querySelectorAll("[data-capslock]")) {
+  const warn = input.closest("label").querySelector(".caps-warn");
+  const check = (event) => { if (event.getModifierState) warn.hidden = !event.getModifierState("CapsLock"); };
+  input.addEventListener("keydown", check);
+  input.addEventListener("keyup", check);
+  input.addEventListener("blur", () => { warn.hidden = true; });
+}
+
+document.querySelectorAll("[data-guide-search]").forEach((input) => {
+  const none = document.querySelector("[data-guide-none]");
+  input.addEventListener("input", () => {
+    const words = input.value.toLowerCase().split(/\s+/).filter(Boolean);
+    let shown = 0;
+    document.querySelectorAll("[data-guide-group]").forEach((group) => {
+      let left = 0;
+      group.querySelectorAll("[data-guide-item]").forEach((item) => {
+        const text = item.textContent.toLowerCase();
+        const match = words.every((w) => text.includes(w));
+        item.hidden = !match;
+        if (match) left++;
+      });
+      group.hidden = !left;
+      shown += left;
+    });
+    if (none) none.hidden = shown > 0;
+  });
 });

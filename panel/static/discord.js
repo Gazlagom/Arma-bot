@@ -51,6 +51,7 @@ if (form && form.dataset.kind === "staffalerts") {
   const starting = {
     tk_kick: () => 5, tk_ban: () => 8,
     mines_kick: () => Number(field("mines").value) + 1, mines_ban: () => Number(field("mines").value) + 4,
+    warn_kick: () => 2, warn_ban: () => 3,
   };
   for (const box of form.querySelectorAll("[data-auto]")) {
     const toggle = box.querySelector('input[type="checkbox"]');
@@ -71,14 +72,16 @@ if (form && form.dataset.kind === "staffalerts") {
       tk_kick: auto("tk_kick"), tk_ban: auto("tk_ban"), tk_ban_length: field("tk_ban_length").value,
       mines_kick: auto("mines_kick"), mines_ban: auto("mines_ban"),
       mines_ban_length: field("mines_ban_length").value,
+      warn_kick: auto("warn_kick"), warn_ban: auto("warn_ban"), warn_ban_length: field("warn_ban_length").value,
       loadout_on: field("loadout_on").checked, loadout_scopes: field("loadout_scopes").value,
       loadout_morphine: field("loadout_morphine").value, loadout_ping_role: field("loadout_ping_role").value,
       loadout_kick: field("loadout_kick").checked, loadout_ban: field("loadout_ban").checked,
       loadout_ban_length: field("loadout_ban_length").value,
-      ...Object.fromEntries(["xp", "supply", "grief", "vehicle", "ownmines", "teleport", "evasion"].flatMap((kind) => [
+      ...Object.fromEntries(["xp", "supply", "grief", "vehicle", "ownmines", "teleport", "evasion", "watch"].flatMap((kind) => [
         [`${kind}_on`, field(`${kind}_on`).checked], [`${kind}_ping_role`, field(`${kind}_ping_role`).value]])),
       ...Object.fromEntries(["xp_gain", "supply_gain", "grief_count", "vehicle_roadkills", "vehicle_wrecks",
-        "vehicle_spawns", "ownmines", "teleport_km"].map((key) => [key, field(key).value])) });
+        "vehicle_spawns", "ownmines", "teleport_km", "mines_discord_tk", "xp_discord", "teleport_discord",
+        "ownmines_discord", "spawns_discord"].map((key) => [key, field(key).value])) });
   });
 }
 if (form && form.dataset.kind === "feedback") {
@@ -406,11 +409,35 @@ function welcomeEditor(isPost) {
     return input;
   }
 
+  // Sections fold like buttons: one line each, tap to open, so a long message
+  // doesn't push everything else off a phone screen.
+  let openSection = null;
+  const sectionKeys = new WeakMap();
+  const sectionKey = (section) => sectionKeys.get(section) || (sectionKeys.set(section, newId()), sectionKeys.get(section));
+
+  function sectionSummary(section, i) {
+    const words = (section.text || "").replace(/\*\*|__|\*|_|`/g, "").replace(/\s+/g, " ").trim();
+    return h("span", { class: "dc-summary" }, h("b", {}, section.heading || `Section ${i + 1}`),
+      h("span", { class: "muted" }, words || "No text yet"));
+  }
+
   function drawSections() {
-    sectionsBox.replaceChildren(...doc.sections.map((section, i) => h("div", { class: "dc-item" },
-      h("div", { class: "row" }, h("b", {}, `Section ${i + 1}`), mover(doc.sections, i, drawSections)),
-      field("Heading (optional)", bound(section, "heading", { maxlength: 256 })),
-      field("Text", bound(section, "text", { rows: 5 }, "textarea")))));
+    sectionsBox.replaceChildren(...doc.sections.map((section, i) => {
+      const key = sectionKey(section);
+      if (openSection !== key) {
+        return h("div", { class: "dc-item dc-closed" },
+          h("div", { class: "row" },
+            h("button", { type: "button", class: "dc-open", title: "Edit this section",
+                          on: { click: () => { openSection = key; drawSections(); } } }, sectionSummary(section, i)),
+            mover(doc.sections, i, drawSections)));
+      }
+      const head = h("button", { type: "button", class: "dc-open", title: "Close",
+                                 on: { click: () => { openSection = null; drawSections(); } } }, sectionSummary(section, i), " ▴");
+      return h("div", { class: "dc-item dc-editing", on: { input: () => head.replaceChildren(sectionSummary(section, i), " ▴") } },
+        h("div", { class: "row" }, head, mover(doc.sections, i, drawSections)),
+        field("Heading (optional)", bound(section, "heading", { maxlength: 256 })),
+        field("Text", bound(section, "text", { rows: 5 }, "textarea")));
+    }));
     draw();
   }
 
@@ -445,8 +472,9 @@ function welcomeEditor(isPost) {
   function summary(button) {
     const what = types[button.type] || button.type;
     const swatch = h("span", { class: `dc-swatch s-${button.type === "url" ? "grey" : button.style}` });
-    return h("span", { class: "dc-summary" }, h("span", { class: "muted" }, `Line ${button.line}`), swatch,
-      h("b", {}, [button.emoji, button.label].filter(Boolean).join(" ") || "(no label)"), h("span", { class: "muted" }, what));
+    return h("span", { class: "dc-summary" }, swatch,
+      h("b", {}, [button.emoji, button.label].filter(Boolean).join(" ") || "(no label)"),
+      h("span", { class: "muted" }, `Line ${button.line} · ${what}`));
   }
 
   function drawButtons() {
@@ -506,7 +534,9 @@ function welcomeEditor(isPost) {
   }
 
   document.getElementById("dc-add-section").addEventListener("click", () => {
-    doc.sections.push({ heading: "", text: "" });
+    const added = { heading: "", text: "" };
+    doc.sections.push(added);
+    openSection = sectionKey(added);
     drawSections();
   });
   document.getElementById("dc-add-button").addEventListener("click", () => {

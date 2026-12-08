@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -18,6 +19,10 @@ from .alerts import Alerts
 from .connections import LogReader
 from .db import PanelDB, now
 from .rcon import RconClient, RconError, RconReply
+
+# Set while a person's button press is being handled, so a test copy can tell their
+# kicks and bans from the ones the panel makes by itself.
+BY_PERSON = contextvars.ContextVar("by_person", default=False)
 from bot.discord import welcome_doc
 from bot.discord.ban_roles import length_text
 from .suspicion import DEFAULTS, Detector, check_settings
@@ -66,6 +71,8 @@ STACK_RETRY = 300
 # A warned player's next teamkill this close, by bullet or similar, earns an automatic ban.
 WARNED_METRES = 100
 WARNED_BAN = 10 * 3600
+# The watch list says someone joined at most this often per server.
+WATCH_GAP = 1800
 # Explosions and crashes: a car blast can't be told from a grenade in the log, so none of them count.
 WARNED_SKIP = {"EXPLOSIVE", "FRAGMENTATION", "INCENDIARY", "COLLISION"}
 
@@ -121,7 +128,6 @@ class ServerState:
     memory: int = 0
     process_age: int = 0
     fresh: int = 0
-    check: dict | None = None
     ping_ms: int = 0
     fps: float = 0.0
     fps_at: int = 0
@@ -143,8 +149,14 @@ class ServerState:
     # Autosave check alerts already sent this game, and the vehicles wrecked at their own main base.
     save_game: int = 0
     save_alerted: set = field(default_factory=set)
+    # How often each "Discord the second time" finding was seen this game.
+    save_seen: Counter = field(default_factory=Counter)
+    # AP mine layers already posted to Discord this game.
+    mine_loud: set = field(default_factory=set)
     home_wrecks: list = field(default_factory=list)
     evasion_alerted: dict = field(default_factory=dict)
+    watch_alerted: dict = field(default_factory=dict)
+    ip_alerted: dict = field(default_factory=dict)
     # Players on now whose ban evasion check has run this time they're on.
     evasion_checked: set = field(default_factory=set)
     # The side each player last joined in the log, for the players-per-side chart.
@@ -183,7 +195,7 @@ class ServerManager:
                  alerts: Alerts | None = None):
         self.config = config
         self.db = db
-        self.alerts = alerts or Alerts(config.discord_webhook)
+        self.alerts = alerts or Alerts("" if config.test_copy else config.discord_webhook)
         self.client_factory = client_factory
         self.sampler = sampler
         self.settle = memory.SETTLE_SECONDS
@@ -215,15 +227,17 @@ class ServerManager:
             self._tasks.append(asyncio.create_task(self._watch_amp()))
 
     def _start_state(self, state: ServerState):
+        # A server added while someone's request runs still watches as the panel, not as them.
+        own = contextvars.Context()
         tasks = self._state_tasks.setdefault(state.config.id, [])
         if state.config.configured:
-            tasks.append(asyncio.create_task(self._run(state)))
+            tasks.append(own.run(asyncio.create_task, self._run(state)))
         else:
             state.error = ("RCON is not set up in this server's serverconfig.json" if state.config.amp_instance
                            else "RCON is not set up in panel.local.json")
         if state.config.log_dir:
-            tasks.append(asyncio.create_task(self._watch_logs(state)))
-            tasks.append(asyncio.create_task(self._watch_loadouts(state)))
+            tasks.append(own.run(asyncio.create_task, self._watch_logs(state)))
+            tasks.append(own.run(asyncio.create_task, self._watch_loadouts(state)))
         self._tasks.extend(tasks)
 
     def add_server(self, config: ServerConfig) -> ServerState:
@@ -516,11 +530,12 @@ class ServerManager:
             self.save_checks(state, game, last["saved"], found[1], before, snapshot)
 
     def save_checks(self, state: ServerState, game: int, was: int, saved: int, before: dict, after: dict):
-        """The exploit checks over two autosaves in a row. Each finding goes to the staff channel and the
-        live feed once a game; none of them kicks or bans."""
+        """The exploit checks over two autosaves in a row. Each finding goes to the live feed and the Watch page
+        once a game; whether it also goes to Discord depends on its route (save_checks.route). None of them kicks
+        or bans."""
         settings = self.staff_alert_settings()
         if state.save_game != game:
-            state.save_game, state.save_alerted, state.home_wrecks = game, set(), []
+            state.save_game, state.save_alerted, state.home_wrecks, state.save_seen = game, set(), [], Counter()
         kills = Counter(k for at, k, kind, _ in state.kill_log if was - 30 <= at <= saved + 30)
         roadkills = Counter(k for at, k, kind, damage in state.kill_log
                             if kind == "teamkill" and damage == "COLLISION" and at >= game)
@@ -532,12 +547,20 @@ class ServerManager:
         found = save_checks.run(before, after, saved - was, settings, name, kills,
                                 self.db.game_vehicles(state.config.id, game) if settings["vehicle_on"] else {},
                                 roadkills, state.home_wrecks)
-        for title, once, text in found:
+        for title, once, text, way in found:
             if once in state.save_alerted:
                 continue
-            state.save_alerted.add(once)
-            self.db.add_staff_alert(state.config.id, saved, f"{title} on {state.config.name}", text)
-            self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
+            quiet = way == "panel"
+            if way == "repeat":
+                state.save_seen[once] += 1
+                quiet = state.save_seen[once] < 2
+                if not quiet:
+                    text += " Second time this game."
+            if way != "repeat" or not quiet:
+                state.save_alerted.add(once)
+            self.db.add_staff_alert(state.config.id, saved, f"{title} on {state.config.name}", text, quiet=quiet)
+            if state.save_seen[once] < 2 or way != "repeat":
+                self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
 
     @staticmethod
     def spawn_kit(person, character_prefab, names):
@@ -673,7 +696,7 @@ class ServerManager:
         if moved:
             self.db.add_connections(state.config.id, events, moved)
             self.db.add_kills(state.config.id, archive.kill_rows(events))
-            # Don't wait for the next player list: a join from a banned IP is dealt with as it's read.
+            # Don't wait for the next player list: a join from a banned IP is flagged as it's read.
             for event in events:
                 if event.get("kind", "identity") == "identity" and event.get("ip") and now() - event["at"] < 300:
                     await self.ban_for_banned_ip(state, event["identity"], event["name"])
@@ -697,14 +720,23 @@ class ServerManager:
         if state.detector.game != before:
             # The tallies start again each game, so last game's running lines mustn't swallow this game's first flag.
             state.running.clear()
+            state.mine_loud.clear()
         actions = []
         for flag in flags + state.detector.flush(now()):
             self.suspicious(state, flag)
             if not flag.get("mines") or now() - flag["at"] >= 900:
                 continue
-            if flag.get("first") and settings["mines_on"]:
+            if not settings["mines_on"]:
+                continue
+            # Mining the enemy is fair play: Discord hears about it once they've killed enough teammates,
+            # the Watch page gets the first flag either way.
+            key = flag["key"][1]
+            loud = state.detector.mines.get(key, {}).get("tk", 0) >= settings.get("mines_discord_tk", 2)
+            if flag.get("first") or (loud and key not in state.mine_loud):
+                if loud:
+                    state.mine_loud.add(key)
                 self.db.add_staff_alert(state.config.id, flag["at"], f"AP mine spam on {state.config.name}",
-                                        flag["text"].replace(flag["name"], f"**{flag['name']}**", 1))
+                                        flag["text"].replace(flag["name"], f"**{flag['name']}**", 1), quiet=not loud)
         # The alert counts every mine kill, so staff see who's laying loads of them. The automatic kick
         # and ban count only teammates killed, since mining the enemy is fair play.
         for event in events:
@@ -901,9 +933,6 @@ class ServerManager:
                 state.fresh = self._saved_baseline(state, sample["pid"], started)
                 if state.pid:
                     self._process_gone(state, at=started)
-                    # A new server process starts with clean memory, so an old warning no longer applies.
-                    if state.check and state.check["status"] != "waiting":
-                        state.check = None
                 if sample["age"] < 300:
                     self.db.add_event(state.config.id, "started", "", at=started)
             state.pid, state.memory, state.process_age = sample["pid"], sample["rss"], sample["age"]
@@ -913,7 +942,6 @@ class ServerManager:
             if not state.fresh and self.settle <= state.process_age <= self.settle + memory.BASELINE_WINDOW:
                 state.fresh = state.memory
                 self.db.save_baseline(state.config.id, state.pid, now() - state.process_age, state.memory)
-        self._finish_check(state)
 
     def _saved_baseline(self, state: ServerState, pid: int, started: float) -> int:
         """The fresh-start reading for this server process, if one was taken
@@ -936,30 +964,6 @@ class ServerManager:
         text = f"The server program ended without anyone pressing a button. {detail}".strip()
         self.db.add_staff_alert(state.config.id, at or now(), f"Server crash on {state.config.name}",
                                 text + (f"\nThe last lines of its log:\n```\n{tail}\n```" if tail else ""))
-
-    async def start_mission_check(self, server_id: str, username: str):
-        state = self.states[server_id]
-        if not state.config.service:
-            return
-        await self.refresh_memory(state)
-        if state.pid:
-            state.check = {"status": "waiting", "by": username, "started": now(), "pid": state.pid,
-                           "before": state.memory, "fresh": state.fresh}
-
-    def _finish_check(self, state: ServerState):
-        check = state.check
-        if not check or check["status"] != "waiting" or now() - check["started"] < self.settle:
-            return
-        if state.pid != check["pid"]:
-            status, message = "ok", "The server program restarted since, so its memory was fully cleared."
-        elif not state.pid:
-            return
-        else:
-            status, message = memory.verdict(check["before"], state.memory, check["fresh"])
-        check.update(status=status, after=state.memory, message=message, finished=now())
-        self.db.log(check["by"], "mission restart check", state.config.id, detail=message, ok=status != "leak")
-        if status == "leak":
-            self.alerts.send(f"{state.config.name}: memory didn't clear", message, alert_colours.GOLD)
 
     async def _connect(self, state: ServerState):
         cfg = state.config
@@ -1020,6 +1024,8 @@ class ServerManager:
             raise RconError("unknown server")
         if not (state.online and state.client):
             raise RconError(state.error or "server is offline")
+        if self.config.test_copy and text != state.config.commands["players"] and not BY_PERSON.get():
+            raise RconError("this is the test copy, which leaves automatic kicks and bans to the real panel")
         try:
             return await state.client.command(text)
         except RconReply:
@@ -1076,16 +1082,20 @@ class ServerManager:
         return self.db.staff_ids() | self.config_admins()
 
     async def enforce_ip_bans(self, state: ServerState):
-        """Kick banned accounts that are still connected, and ban any other
-        account that joins from an IP-banned address."""
+        """Kick banned accounts that are still connected, and alert staff when another
+        account joins from an IP-banned address."""
         # Ban evasion is checked once when someone joins, not on every poll.
         online = {p["identity"] for p in state.players if p["identity"]}
         state.evasion_checked &= online
         joined = online - state.evasion_checked
-        if joined and self.staff_alert_settings()["evasion_on"]:
+        if joined:
+            settings = self.staff_alert_settings()
             for player in state.players:
                 if player["identity"] in joined:
-                    self.ban_evasion(state, player["identity"], player["name"])
+                    if settings["evasion_on"]:
+                        self.ban_evasion(state, player["identity"], player["name"])
+                    if settings["watch_on"]:
+                        self.watched_joined(state, player["identity"], player["name"])
         state.evasion_checked |= joined
         for player in state.players:
             identity = player["identity"]
@@ -1119,22 +1129,62 @@ class ServerManager:
         self.db.add_staff_alert(state.config.id, now(), f"Ban evasion on {state.config.name}", text)
         self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
 
+    def watched_joined(self, state: ServerState, identity: str, name: str):
+        """A staff alert when someone on the watch list joins, at most once every 30 minutes per server."""
+        row = self.db.watched(identity)
+        if row is None or now() - state.watch_alerted.get(identity, 0) < WATCH_GAP:
+            return
+        state.watch_alerted[identity] = now()
+        why = f": {row['reason']}" if row["reason"] else ""
+        text = f"**{name}** joined {state.config.name}. On the watch list, added by {row['added_by']}{why}"
+        self.db.add_staff_alert(state.config.id, now(), f"Watched player joined {state.config.name}", text)
+        self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
+
+    async def warning_limits(self, identity: str, name: str):
+        """After a warning is given: kicks or bans them once they reach the count set on the Staff alerts
+        page. Returns what was done ("kick", "ban" or "")."""
+        settings = self.staff_alert_settings()
+        count = self.db.warning_count(identity)
+        ban_at, kick_at = settings["warn_ban"], settings["warn_kick"]
+        action = "ban" if ban_at and count >= ban_at else "kick" if kick_at and count >= kick_at else ""
+        if not action or identity in self.staff_ids() or self.db.active_ban(identity):
+            return ""
+        what = f"reaching {count} warnings"
+        if action == "ban":
+            seconds = settings["warn_ban_length"]
+            ban = self.db.ban(self.db.add_ban(identity, name, f"{count} warnings (automatic ban)", "Automatic",
+                                              now() + seconds if seconds else None))
+            await self.push_ban(ban)
+            where = await self.kick_everywhere(identity)
+            length = f"for {length_text(seconds)}" if seconds else "permanently"
+            text = f"**{name}** was banned {length} for {what}."
+        else:
+            where = await self.kick_everywhere(identity)
+            if not where:
+                return ""
+            text = f"**{name}** was kicked for {what}."
+        self.db.log("Automatic", f"auto {action}", "", name, text.replace("**", ""))
+        self.db.add_staff_alert(where[0] if where else "", now(),
+                                f"Auto-{'banned' if action == 'ban' else 'kicked'} for warnings", text)
+        return action
+
     async def ban_for_banned_ip(self, state: ServerState, identity: str, name: str):
-        """Ban an account that has connected from an IP-banned address, and kick it if it's on."""
-        if self.db.active_ban(identity):
+        """Someone joined from an IP that's banned with another account. Staff alert only, at most once a day
+        per account: an IP is shared by houses, mobile networks and ISPs, so it never bans or kicks on its own."""
+        if self.db.active_ban(identity) or now() - state.ip_alerted.get(identity, 0) < 86400:
             return
         hit = self.db.ip_ban_hit(identity)
         if hit is None:
             return
+        state.ip_alerted[identity] = now()
         source = hit["name"] or hit["identity"]
-        reason = f"{hit['reason']} (same IP as {source})"
-        ban = self.ip_ban_account(identity, name, reason, "panel", hit["expires_at"])
-        await self.push_ban(ban)
-        await self.kick_everywhere(identity)
-        detail = f"joined from an IP that is banned with {source} ({hit['reason']})"
-        self.db.log("panel", "IP ban", state.config.id, name, detail)
-        self.alerts.send(f"Banned {name} on {state.config.name}", detail.capitalize(),
-                         alert_colours.RED, [("Identity", identity), ("Same IP as", source)])
+        text = (f"**{name}** joined from the same IP as **{source}**, who is banned"
+                f" ({hit['reason'] or 'no reason given'}). Not banned: check before acting, IPs can be shared.")
+        self.db.add_staff_alert(state.config.id, now(), f"Same IP as a banned player on {state.config.name}", text)
+        self.db.add_feed(state.config.id, "sus", text.replace("**", ""))
+        self.db.log("panel", "same IP as banned", state.config.id, name, f"same IP as {source} ({hit['reason']})")
+        self.alerts.send(f"{name} shares an IP with banned {source}", text.replace("**", ""),
+                         alert_colours.GOLD, [("Identity", identity), ("Same IP as", source)])
 
     def ip_ban_account(self, identity, name, reason, by, expires_at):
         """Ban one account and every IP it has used."""

@@ -20,7 +20,7 @@ from panel.servers import ServerManager
 import asyncio
 
 from panel import web as web_module
-from panel.web import AMP, FILES_ROOT, create_app
+from panel.web import AMP, FILES_ROOT, create_app, JOB_TASKS
 
 
 class FolderTests(unittest.TestCase):
@@ -87,11 +87,18 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         self.client = TestClient(TestServer(self.app))
         await self.client.start_server()
         self.addAsyncCleanup(self.client.close)
+        patch = mock.patch("panel.web.WATCH_PAUSE", 0)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     async def login(self, who):
         await self.client.post("/login", data={"username": who, "password": f"{who}-password"})
         page = await (await self.client.get("/settings")).text()
         return re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+
+    async def jobs(self):
+        """Power buttons and the like finish in the background; wait for them."""
+        await asyncio.gather(*list(self.app[JOB_TASKS]))
 
     async def test_managers_browse_edit_upload_and_delete(self):
         token = await self.login("chief")
@@ -137,6 +144,62 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/files/Plus01/..%2fother")).status, 404)
         actions = {r["action"] for r in self.db.all("SELECT action FROM audit")}
         self.assertTrue({"edited file", "uploaded file", "made folder", "renamed file", "deleted file"} <= actions)
+
+    async def test_quick_actions_and_the_save(self):
+        token = await self.login("chief")
+        profile = self.root / "Plus01" / "arma-reforger" / "1874900" / "AReforgerMaster" / "profile"
+        (profile / ".save").mkdir(parents=True)
+        (profile / ".save" / "game.blob").write_bytes(b"x")
+        (profile / "logs" / "old").mkdir(parents=True)
+        page = await (await self.client.get("/files/Plus01/Configs")).text()
+        self.assertIn("Profile folder", page)
+        self.assertIn("Delete the save (.save)", page)
+        quick = "/files/Plus01?do=quick&csrf=" + token
+
+        labels = [label for label, _, _ in files.quick_actions(self.root / "Plus01")]
+        save = f"b{labels.index('Delete the save (.save)')}"
+        # Not while the game runs.
+        with mock.patch("panel.files.game_process", return_value={"pid": 1, "memory": 0, "up": 5}):
+            self.assertIn("disabled", await (await self.client.get("/files/Plus01")).text())
+            await self.client.post(quick, data={"quick": "run", "key": save})
+        self.assertTrue((profile / ".save").exists())
+        await self.client.post(quick, data={"quick": "run", "key": save})
+        self.assertFalse((profile / ".save").exists())
+        self.assertTrue(profile.is_dir())
+
+        # Your own: one that empties the profile's logs on every server, kept with the profile token.
+        await self.client.post(quick, data={"quick": "add", "label": "Clear logs", "kind": "empty",
+                                            "path": files.relative(self.root / "Plus01", profile / "logs"), "every": "1"})
+        row = self.db.all("SELECT * FROM file_actions")[0]
+        self.assertEqual((row["server"], row["path"], row["kind"], row["stopped"]), ("", "{profile}/logs", "empty", 0))
+        self.assertIn("Clear logs", await (await self.client.get("/files/Plus01")).text())
+        await self.client.post(quick, data={"quick": "run", "key": f"c{row['id']}"})
+        self.assertTrue((profile / "logs").is_dir())
+        self.assertEqual(list((profile / "logs").iterdir()), [])
+        await self.client.post(quick, data={"quick": "remove", "key": f"c{row['id']}"})
+        self.assertEqual(self.db.all("SELECT * FROM file_actions"), [])
+        # Nothing outside the server, and not the whole folder.
+        self.assertEqual((await self.client.post(quick, data={"quick": "add", "label": "x", "kind": "delete", "path": "../Other"})).status, 404)
+        await self.client.post(quick, data={"quick": "add", "label": "x", "kind": "delete", "path": ""})
+        self.assertEqual(self.db.all("SELECT * FROM file_actions"), [])
+        actions = {r["action"] for r in self.db.all("SELECT action FROM audit")}
+        self.assertTrue({"ran file quick action", "added file quick action", "removed file quick action"} <= actions)
+
+    async def test_tick_several_to_delete_or_move(self):
+        token = await self.login("chief")
+        cfg = self.root / "Plus01" / "Configs"
+        for name in ("a.txt", "b.txt", "c.txt"):
+            (cfg / name).write_text(name)
+        (cfg / "old").mkdir()
+        await self.client.post("/files/Plus01/Configs", data={"csrf": token, "action": "move_picked", "to": "Configs/old",
+                                                               "pick": ["a.txt", "b.txt"]})
+        self.assertEqual(sorted(p.name for p in (cfg / "old").iterdir()), ["a.txt", "b.txt"])
+        await self.client.post("/files/Plus01/Configs", data={"csrf": token, "action": "move_picked", "to": "Configs/old",
+                                                               "pick": ["old"]})
+        self.assertTrue((cfg / "old").is_dir())
+        await self.client.post("/files/Plus01/Configs", data={"csrf": token, "action": "delete_picked", "pick": ["old", "c.txt", "../data.bin"]})
+        self.assertEqual(sorted(p.name for p in cfg.iterdir()), ["serverconfig.json"])
+        self.assertTrue((self.root / "Plus01" / "data.bin").exists())
 
     async def test_the_server_manager_is_for_managers(self):
         await self.login("boss")
@@ -746,10 +809,13 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("panel.files.amp_running", return_value=False):
             page = await (await self.client.get("/manage")).text()
         self.assertIn('action="/instances/Plus01/start"', page)
-        for words in (">OYB Plus</a>", "[OYB] Plus | Modded", "<span> / 64</span>", "AMP off", "Servers running"):
+        for words in (">OYB Plus</a>", "[OYB] Plus | Modded", "<small> / 64</small>", "AMP off", "<dt>Running</dt>"):
             self.assertIn(words, page)
+        amp.status = mock.AsyncMock(return_value={"State": 0})
         await self.client.post("/instances/Plus01/start", data={"csrf": token})
+        await self.jobs()
         amp.instance_power.assert_awaited_once_with("Plus01", "start")
+        self.assertTrue(self.db.one("SELECT 1 FROM audit WHERE action = 'start AMP instance' AND ok = 1"))
         self.assertEqual((await self.client.post("/instances/..%2fx/start", data={"csrf": token})).status, 404)
 
     def test_a_running_game_reports_its_memory_and_uptime(self):
@@ -808,7 +874,9 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Running", overview)
         self.assertIn("Active Users", overview)
         await self.client.post("/manage/Plus01/power/restart", data={"csrf": token})
-        amp.power.assert_awaited_once_with({"InstanceID": "p", "InstanceName": "Plus01"}, "restart")
+        await self.jobs()
+        self.assertEqual(amp.power.await_args.args, ({"InstanceID": "p", "InstanceName": "Plus01"}, "restart"))
+        self.assertTrue(self.db.one("SELECT 1 FROM audit WHERE action = 'restart through AMP' AND ok = 1"))
 
         console = await (await self.client.get("/manage/Plus01/console")).text()
         self.assertIn("Player joined", console)
@@ -996,7 +1064,8 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((profile / ".save").exists())
         token = await self.login("chief")
         with mock.patch("panel.files.amp_running", side_effect=[True, False]):
-            await self.client.post("/manage/Plus01/newgame", data={"csrf": token})
+            await self.client.post("/manage/Plus01/newgame", data={"csrf": token}, allow_redirects=False)
+            await self.jobs()
         self.assertEqual([c.args for c in amp.instance_power.await_args_list],
                          [("Plus01", "stop"), ("Plus01", "start")])
         self.assertFalse((profile / ".save").exists())
@@ -1004,7 +1073,7 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([p.read_text() for p in kept], ["progress"])
         self.assertTrue(trash.exists())
         self.assertTrue(self.db.one("SELECT 1 FROM audit WHERE action = 'new game'"))
-        self.assertIn("is on a new game", await (await self.client.get("/manage/Plus01")).text())
+        self.assertIn("On a new game and starting", await (await self.client.get("/manage/Plus01")).text())
 
     async def test_new_game_on_a_stopped_server_does_not_start_it(self):
         profile = self.root / "Plus01" / "arma-reforger" / "1874900" / "AReforgerMaster" / "profile"
@@ -1014,7 +1083,8 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         self.app[AMP] = amp
         token = await self.login("chief")
         with mock.patch("panel.files.amp_running", return_value=False):
-            await self.client.post("/manage/Plus01/newgame", data={"csrf": token})
+            await self.client.post("/manage/Plus01/newgame", data={"csrf": token}, allow_redirects=False)
+            await self.jobs()
         amp.instance_power.assert_not_awaited()
         self.assertFalse((profile / ".save").exists())
 
@@ -1044,7 +1114,8 @@ class FileManagerTests(unittest.IsolatedAsyncioTestCase):
         await self.client.post("/manage/Plus01/delete", data={"csrf": token, "confirm": "plus01"})
         amp.delete_instance.assert_not_awaited()                     # has to be typed exactly
         with mock.patch("panel.files.amp_running", side_effect=[True, False]):
-            await self.client.post("/manage/Plus01/delete", data={"csrf": token, "confirm": "Plus01"})
+            await self.client.post("/manage/Plus01/delete", data={"csrf": token, "confirm": "Plus01"}, allow_redirects=False)
+            await self.jobs()
         amp.instance_power.assert_awaited_once_with("Plus01", "stop")
         amp.delete_instance.assert_awaited_once_with("Plus01")
         saved = list((self.root.parent / files.BACKUPS).glob("Plus01-*.tar.gz"))

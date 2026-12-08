@@ -1,14 +1,15 @@
 """Read-only account-linking channel with private submissions and admin review."""
 import logging
-import os
 from pathlib import Path
 import sqlite3
 import uuid
 from contextlib import closing
 import discord
 
+from bot.discord import look
 from bot.discord.interactions import ack, say, update
 from bot.storage.account_links import LinkConflict
+from bot import config as conf
 
 LOG = logging.getLogger("reforger.join_oyb")
 MARKER = "OYB • Verified Reforger account linking"
@@ -154,8 +155,8 @@ class LinkModal(discord.ui.Modal, title="Link your Reforger account"):
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             typed = str(self.name_input).strip()
-            identity = resolve_identity(os.getenv("PLAYTIME_DB", "data/playtime.sqlite3"), typed)
-            name = known_name(os.getenv("PLAYTIME_DB", "data/playtime.sqlite3"), identity) or typed
+            identity = resolve_identity(conf.playtime_db(), typed)
+            name = known_name(conf.playtime_db(), identity) or typed
             # The tracker matched one player and nobody has claimed them, so
             # there is nothing for an admin to weigh up.
             text = await self._link_now(interaction, identity, name)
@@ -353,7 +354,7 @@ class ForceLinkModal(discord.ui.Modal, title="Force-link a Reforger account"):
         name = str(self.name_input).strip()
         # Searching the playtime database comes next; take the submit first.
         await ack(interaction, thinking=True)
-        candidates = find_candidates(os.getenv("PLAYTIME_DB", "data/playtime.sqlite3"), name)
+        candidates = find_candidates(conf.playtime_db(), name)
         if not candidates:
             await say(interaction,
                       f"No game account found under **{discord.utils.escape_markdown(name)}**. "
@@ -392,6 +393,9 @@ class JoinView(discord.ui.View):
     # link-request channel; members should not see admin buttons at all.
 
 
+INFO_MARK = 7114
+
+
 async def prepare_join_channel(bot, guild, overwrites):
     db = bot.account_links.db
     row = db.execute("SELECT channel,message FROM join_channel WHERE guild=?", (guild.id,)).fetchone()
@@ -417,31 +421,19 @@ async def prepare_join_channel(bot, guild, overwrites):
             info = await channel.fetch_message(row[1])
         except discord.NotFound:
             pass
-    def owned(m):
-        return m.author.id == bot.user.id and any(e.footer.text == MARKER for e in m.embeds)
-    if info is not None and not owned(info):
-        info = None
-    if info is None:
-        async for candidate in channel.history(limit=None):
-            if owned(candidate):
-                info = candidate
-                break
-    embed = discord.Embed(title="Join OYB", colour=0x5865F2, description=(
-        "Link your Discord account to your Reforger player for community XP ranks.\n\n"
+    card = look.Card(JoinView(bot), "## Join OYB",
+        "Link your Discord account to your Reforger player for community XP ranks.",
         "**1.** Join an OYB game server so we can find your player.\n"
         "**2.** Press **Link Reforger account** and enter your exact in-game name.\n"
-        "**3.** An admin checks ownership and approves your link.\n\n"
+        "**3.** An admin checks ownership and approves your link.", "---", look.small(
         "Your request and link status are private. We store your Discord ID and game identity so name changes won't lose your tracked time. "
         "Ranks begin at **OYB Renegade**. Earn **1 XP per 10 tracked minutes** across OYB servers "
         "plus **1 XP per new Discord post** after your link is approved. Partial playtime is saved. "
         "Previously earned XP is retained. "
         "Roles update automatically, usually within 15 seconds of recorded time. "
-        "Use **/rank** to see your card or **My link status** for your XP. Ranks give no gameplay perks."))
-    embed.set_footer(text=MARKER)
-    if info is None:
-        info = await channel.send(embed=embed, view=JoinView(bot), silent=True,
-                                  allowed_mentions=discord.AllowedMentions.none())
-    else:
-        await info.edit(embed=embed, view=JoinView(bot), allowed_mentions=discord.AllowedMentions.none())
+        "Use **/rank** to see your card or **My link status** for your XP. Ranks give no gameplay perks."),
+        kind="info", marker=INFO_MARK)
+    legacy = lambda m: any(e.footer and e.footer.text == MARKER for e in m.embeds)
+    info = await look.keep(channel, bot.user.id, card, INFO_MARK, legacy, known=info, limit=None)
     with db:
         db.execute("UPDATE join_channel SET message=? WHERE guild=?", (info.id, guild.id))

@@ -6,13 +6,13 @@ import asyncio
 from contextlib import closing
 import json
 import logging
-import os
 import re
 from pathlib import Path
 import sqlite3
 import time
 
 import discord
+from bot import config as conf
 
 LOG = logging.getLogger("reforger.ban_roles")
 PREFIX = "Banned · "
@@ -94,16 +94,15 @@ def ban_message(guild_name, name, reason, created, expires, appeal="", title="",
         for key, value in values.items():
             template = template.replace(key, value)
         return template
-    embed = discord.Embed(title=fill(title or DM_TITLE)[:256], colour=0x6E2F29,
-                          description=fill(text or DM_TEXT)[:4000])
+    from bot.discord import look
     # An IP ban's reason names the other account on the IP; that may be
     # someone else in their house, so it stays out of the DM.
-    embed.add_field(name="Reason", value=SAME_IP.sub("", reason or "")[:1000] or "Not given", inline=False)
-    embed.add_field(name="Ends", value=f"<t:{int(expires)}:F> (<t:{int(expires)}:R>)" if expires else "Never",
-                    inline=False)
+    lines = [f"**Reason:** {SAME_IP.sub('', reason or '')[:1000] or 'Not given'}",
+             f"**Ends:** {f'<t:{int(expires)}:F> (<t:{int(expires)}:R>)' if expires else 'Never'}"]
     if appeal:
-        embed.add_field(name="Appeal", value=appeal[:1000], inline=False)
-    return embed
+        lines.append(f"**Appeal:** {appeal[:1000]}")
+    return look.card(f"## {fill(title or DM_TITLE)[:200]}", fill(text or DM_TEXT)[:2500], "---", "\n".join(lines),
+                     kind="bad")
 
 
 def ban_settings(path):
@@ -113,11 +112,10 @@ def ban_settings(path):
     found = read_doc(path, "bans")
     if found:
         return found[0]
-    ids = [c.strip() for c in os.getenv("BAN_TICKET_CATEGORY", "").split(",") if c.strip().isdigit()]
-    channel = os.getenv("BAN_TICKET_CHANNEL", "").strip()
-    return {**welcome_doc.default_bans(), "appeal": os.getenv("BAN_APPEAL", "").strip(),
-            "ticket_channel": int(channel) if channel.isdigit() else None,
-            "ticket_categories": [int(i) for i in ids], "panel_url": os.getenv("PANEL_URL", "").strip(),
+    ids = conf.ban_ticket_categories()
+    channel = conf.ban_ticket_channel()
+    return {**welcome_doc.default_bans(), "appeal": conf.ban_appeal(),
+            "ticket_channel": channel, "ticket_categories": ids, "panel_url": conf.panel_url(),
             "tickets_enabled": bool(channel or ids)}
 
 
@@ -138,7 +136,7 @@ def rank(label):
 class BanRoles:
     def __init__(self, bot):
         self.bot = bot
-        self.path = os.getenv("PANEL_DB", "data/panel.sqlite3")
+        self.path = conf.panel_db()
         self.announced = False
         self.noted = set()
         # Members already set right, so each minute doesn't ask Discord again.
@@ -146,7 +144,7 @@ class BanRoles:
         self.applied: dict[int, str] = {}
         self.cleared: set[int] = set()
         self.checked = 0
-        self.dm_state = Path(os.getenv("BAN_DM_STATE", "data/ban_dms.json"))
+        self.dm_state = Path(conf.ban_dm_state())
         self.messaged = self._load_messaged()
 
     async def run(self):
@@ -247,7 +245,7 @@ class BanRoles:
                 self.messaged.update(b[0] for b in bans)
                 continue
             try:
-                await member.send(embed=ban_message(guild.name, name, reason, created, expires, settings["appeal"],
+                await member.send(view=ban_message(guild.name, name, reason, created, expires, settings["appeal"],
                                                     settings["dm_title"], settings["dm_text"]))
                 LOG.info("Sent ban DM to %s", member_id)
             except discord.Forbidden:

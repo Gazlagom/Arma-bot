@@ -4,18 +4,18 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import logging
-import os
 import time
 from pathlib import Path
 
 import discord
 
-from bot.config import (mortar_map_config, mortar_session_ttl, mortar_web_base_url,
+from bot.config import (mortar_command_enabled, mortar_map_config, mortar_session_ttl, mortar_web_base_url,
                         mortar_web_host, mortar_web_port, staging_enabled)
 from bot.storage.notification_store import NotificationStore
+from bot.discord import look
 from bot.discord.server_stats import label_for, format_elapsed
 from bot.tracking.reforger_monitor import ReforgerMonitor
-from bot.discord.timer_bot import TimerBot
+from bot.core import OybBot
 from bot.discord.category_timer import CategoryTimers
 from bot.storage.account_links import AccountLinks
 from bot.discord.join_oyb import prepare_join_channel
@@ -39,6 +39,7 @@ from bot.ranks.message_xp import award_message
 from bot.storage.maintenance import Maintenance
 from bot.discord.server_stats import ServerStats
 from bot.discord import server_stats
+from bot import config as conf
 
 logger = logging.getLogger("reforger.notifications")
 ANNOUNCEMENT_TTL = 30 * 60
@@ -46,6 +47,7 @@ SERVERS_MARKER = "OYB • Servers • Settings, rules and match notifications"
 SERVERS_CARD_MARKER = "OYB • Servers overview"
 RULES_MARKER = "OYB • In-game rules"
 ANNOUNCE_MARKER = "OYB • Match announcements"
+OLD_LAYOUT_GONE = "__old_layout_gone__"
 
 
 def server_status_line(bot, server):
@@ -80,25 +82,35 @@ def default_rules(bot):
     return next((s.rules for s in bot.config.servers if s.enabled), bot.config.servers[0].rules)
 
 
-def servers_embed(bot):
-    """One combined card: every server's live status and settings."""
-    embed = discord.Embed(title=SERVER_INFO.get("title") or SERVERS_TITLE,
-                          description=SERVER_INFO.get("intro") or SERVERS_INTRO, colour=0x2ECC71)
+SERVERS_MARK, RULES_MARK, PING_MARK = 7118, 7119, 7120
+
+
+def servers_blocks(bot):
+    """Every server's live status and settings."""
+    blocks = [f"## {SERVER_INFO.get('title') or SERVERS_TITLE}", SERVER_INFO.get("intro") or SERVERS_INTRO]
     settings = SERVER_INFO.get("settings", {})
     for server in bot.config.servers:
-        value = f"{server_status_line(bot, server)}\n**Settings:** {settings.get(server.id) or server.settings}"
-        embed.add_field(name=label_for(server), value=value[:1024], inline=False)
-    embed.set_footer(text=SERVERS_CARD_MARKER)
-    return embed
+        blocks += ["---", f"### {label_for(server)}\n{server_status_line(bot, server)}\n"
+                          f"**Settings:** {(settings.get(server.id) or server.settings)[:900]}"]
+    return blocks
 
 
-def rules_embed(bot):
-    """Universal in-game rules (identical across all servers), like the old cards."""
+def rules_blocks(bot, room=look.TEXT_LIMIT):
+    """The universal in-game rules (identical across all servers), cut to the room left in the message."""
+    title = f"## {SERVER_INFO.get('rules_title') or RULES_TITLE}"
     rules = SERVER_INFO.get("rules") or default_rules(bot)
-    embed = discord.Embed(title=SERVER_INFO.get("rules_title") or RULES_TITLE, description=rules[:4096],
-                          colour=0x5865F2)
-    embed.set_footer(text=RULES_MARKER)
-    return embed
+    room = max(200, room - len(title) - 10)
+    return [title, rules if len(rules) <= room else rules[:room - 1].rstrip() + "…"]
+
+
+def servers_card(bot):
+    """One message: the status card, then the rules card under it. Discord allows 4000
+    characters of text per message, so the rules get whatever the status leaves."""
+    status = servers_blocks(bot)
+    rules = rules_blocks(bot, look.TEXT_LIMIT - look.text_of(status))
+    view = look.card(*status, kind="good", marker=SERVERS_MARK)
+    view.add_item(look.card(*rules, kind="info", marker=RULES_MARK).children[0])
+    return view
 
 
 def readonly_overwrites(guild, hidden=False):
@@ -117,19 +129,20 @@ def readonly_overwrites(guild, hidden=False):
 
 
 def owns_message(message, user_id, marker):
-    return message.author.id == user_id and any(
-        embed.footer.text == marker for embed in message.embeds
-    )
+    if message.author.id != user_id:
+        return False
+    if marker == SERVERS_CARD_MARKER and look.marked(message, SERVERS_MARK):
+        return True
+    return any(embed.footer.text == marker for embed in message.embeds)
 
 
-class NotificationBot(TimerBot):
+class NotificationBot(OybBot):
     def __init__(self, config):
-        super().__init__(config.guild_id, config.voice_channel_id,
-                         config.status_refresh_seconds, config.join_voice_channel)
+        super().__init__(config.guild_id)
         self.allowed_mentions = discord.AllowedMentions.none()
         self.config = config
         self.store = NotificationStore(config.state_path)
-        self.account_links = AccountLinks(os.getenv("ACCOUNT_LINKS_DB", str(Path(config.state_path).with_name("account_links.sqlite3"))))
+        self.account_links = AccountLinks(conf.account_links_db(str(Path(config.state_path).with_name("account_links.sqlite3"))))
         self.channels_by_server = {}
         self._server_channel = None
         self._servers_card_id = None
@@ -152,7 +165,7 @@ class NotificationBot(TimerBot):
             base_url=mortar_web_base_url(), host=mortar_web_host(), port=mortar_web_port(),
             ttl=mortar_session_ttl(), config=mortar_map_config())
         self.mortar_command = MortarCommand(self)
-        self.help_command = HelpCommand(self)
+        self.help_slash = HelpCommand(self)
         self.leaderboard_display = LeaderboardDisplay(self)
         self.weekly_winners = WeeklyWinners(self)
         self.match_results = MatchResults(self)
@@ -166,6 +179,28 @@ class NotificationBot(TimerBot):
         self.welcome = Welcome(self)
         self._boot_lock = asyncio.Lock()
         self._booted = False
+        # Each feature runs as its own cog, started in this order once the
+        # channels are ready. BOT_FEATURES_OFF switches any of them off.
+        self.feature("match_alerts", owner=self, job="delivery_loop")
+        self.feature("ranks", owner=self.rank_sync, job="run", slash=(self.rank_command.command,))
+        self.feature("message_xp", events={"on_message": self.award_post})
+        self.feature("combat", owner=self.combat_ingestor, job="run",
+                     slash=(self.stats_command.command, self.stats_command.lifetime_command))
+        self.feature("leaderboard", owner=self.leaderboard_display, job="run")
+        self.feature("weekly_winners", owner=self.weekly_winners, job="run")
+        self.feature("live_board", owner=self.live_board, job="run", close="close")
+        self.feature("match_results", owner=self.match_results, close="close")
+        self.feature("heli_board", owner=self.heli_board, job="run")
+        self.feature("server_stats", owner=self.server_stats, job="run")
+        self.feature("maintenance", owner=self.maintenance, job="run")
+        self.feature("ban_roles", owner=self.ban_roles, job="run")
+        self.feature("ban_tickets", events={"on_guild_channel_create": self.ticket_channel,
+                                            "on_thread_create": self.ticket_thread})
+        self.feature("welcome", owner=self.welcome, job="run",
+                     events={"on_member_join": self.arrival, "on_interaction": self.start_here})
+        self.feature("mortar", owner=self.mortar_web, job="run", close="close",
+                     slash=(self.mortar_command.command,) if mortar_command_enabled() else ())
+        self.feature("help", slash=(self.help_slash.command,))
 
     async def setup_hook(self):
         self.leaderboard_display.register()
@@ -178,9 +213,10 @@ class NotificationBot(TimerBot):
         self.add_view(ReviewButtons(self))
         self.add_view(FactionView(self))
         self.add_view(OnboardingView(self))
-        self._jobs.append(asyncio.create_task(self.rank_command.register()))
+        await self.load_features()
+        self._jobs.append(asyncio.create_task(self.sync_commands()))
 
-    async def on_member_join(self, member):
+    async def arrival(self, member):
         """Label an arrival so staff can see who is still at the gate. Needs
         ENABLE_MEMBERS_INTENT; without it Discord never sends this event."""
         if member.guild.id != self.config.guild_id:
@@ -196,31 +232,28 @@ class NotificationBot(TimerBot):
         except Exception:
             logger.exception("Could not greet %s", member.id)
 
-    async def on_interaction(self, interaction):
+    async def start_here(self, interaction):
         try:
             await self.welcome.handle(interaction)
         except Exception:
             logger.exception("Start here button failed")
 
-    async def on_message(self, message):
+    async def award_post(self, message):
         await award_message(self, message)
 
-    async def on_guild_channel_create(self, channel):
+    async def ticket_channel(self, channel):
         try:
             await self.ban_tickets.channel_created(channel)
         except Exception:
             logger.exception("Checking new channel %s for a banned player failed", channel.id)
 
-    async def on_thread_create(self, thread):
+    async def ticket_thread(self, thread):
         try:
             await self.ban_tickets.thread_created(thread)
         except Exception:
             logger.exception("Checking new thread %s for a banned player failed", thread.id)
 
     async def on_ready(self):
-        if self.voice_channel_id:
-            await self._clear_status()
-            await self._disconnect()
         async with self._boot_lock:
             if self._booted:
                 return
@@ -294,11 +327,7 @@ class NotificationBot(TimerBot):
                     await prepare_review_channel(self, guild)
                 except Exception:
                     logger.exception("Link-request review channel unavailable; check Manage Channels/Roles")
-                from bot.discord.server_layout import cleanup_legacy_layout, remove_timer_categories
-                await cleanup_legacy_layout(self, guild)
-                # Remove the retired per-server timer categories; the SERVER STATS
-                # channels now carry the live match counter.
-                await remove_timer_categories(self, guild)
+                await self.retire_old_layout(guild)
                 try:
                     await self.server_stats.prepare(guild)
                 except Exception:
@@ -312,18 +341,7 @@ class NotificationBot(TimerBot):
             for server in self.config.servers:
                 if server.enabled:
                     self._start_monitor(server)
-            self._jobs.append(asyncio.create_task(self.delivery_loop()))
-            self._jobs.append(asyncio.create_task(self.rank_sync.run()))
-            self._jobs.append(asyncio.create_task(self.combat_ingestor.run()))
-            self._jobs.append(asyncio.create_task(self.leaderboard_display.run()))
-            self._jobs.append(asyncio.create_task(self.weekly_winners.run()))
-            self._jobs.append(asyncio.create_task(self.live_board.run()))
-            self._jobs.append(asyncio.create_task(self.heli_board.run()))
-            self._jobs.append(asyncio.create_task(self.server_stats.run()))
-            self._jobs.append(asyncio.create_task(self.maintenance.run()))
-            self._jobs.append(asyncio.create_task(self.ban_roles.run()))
-            self._jobs.append(asyncio.create_task(self.welcome.run()))
-            self._jobs.append(asyncio.create_task(self.mortar_web.run()))
+            self.start_features()
             logger.info("Ready: one combined servers card + announcements channel; %s active game monitors",
                         len(self.monitors))
 
@@ -374,10 +392,10 @@ class NotificationBot(TimerBot):
         )
         self.monitors.append((server.id, monitor))
         jobs = [asyncio.create_task(monitor.run())]
-        if os.getenv("PLAYTIME_ENABLED", "").strip().lower() in ("1", "true", "yes", "on"):
+        if conf.playtime_enabled():
             from bot.tracking.playtime_tracker import Tracker
             tracker = Tracker(server.log_dir,
-                              os.getenv("PLAYTIME_DB", "data/playtime.sqlite3"),
+                              conf.playtime_db(),
                               server.id)
             self._trackers.append(tracker)
             jobs.append(asyncio.create_task(tracker.run()))
@@ -403,10 +421,10 @@ class NotificationBot(TimerBot):
             self._dirty_cards.add(server.id)
 
     async def _servers_channel(self, guild):
-        picked = os.getenv("SERVERS_CHANNEL_ID", "").strip()
-        if picked.isdigit():
+        picked = conf.servers_channel_id()
+        if picked:
             # A channel picked in OYB Control is used as it is: not renamed or locked.
-            channel = guild.get_channel(int(picked))
+            channel = guild.get_channel(picked)
             if isinstance(channel, discord.TextChannel):
                 return channel
             logger.warning("SERVERS_CHANNEL_ID %s is not a text channel I can see; using #servers", picked)
@@ -458,12 +476,19 @@ class NotificationBot(TimerBot):
                 if owns_message(candidate, self.user.id, SERVERS_CARD_MARKER):
                     card = candidate
                     break
-        embeds = [servers_embed(self), rules_embed(self)]
+        if card is not None and card.embeds:
+            # The card in the old embed look can't become the new one; post it again.
+            try:
+                await card.delete()
+            except discord.HTTPException:
+                pass
+            card = None
+        view = servers_card(self)
         if card is None:
-            card = await channel.send(embeds=embeds, silent=True,
+            card = await channel.send(view=view, silent=True,
                                       allowed_mentions=discord.AllowedMentions.none())
-        else:
-            await card.edit(embeds=embeds, allowed_mentions=discord.AllowedMentions.none())
+        elif not look.unchanged(card, view):
+            await card.edit(view=view, allowed_mentions=discord.AllowedMentions.none())
         self._servers_card_id = card.id
         self.store.save_channel("servers", channel.id, card.id)
         # Remove the retired per-server cards (each carried an 'In-game rules' embed).
@@ -479,9 +504,9 @@ class NotificationBot(TimerBot):
         """Resolve where match-start alerts post: MATCH_ALERT_CHANNEL_ID, else the one
         used last time, else the announcements channel, else a created #announcements."""
         channel = None
-        configured = os.getenv("MATCH_ALERT_CHANNEL_ID", "").strip()
-        if configured.isdigit():
-            candidate = guild.get_channel(int(configured))
+        configured = conf.match_alert_channel_id()
+        if configured:
+            candidate = guild.get_channel(configured)
             if isinstance(candidate, discord.TextChannel):
                 channel = candidate
         record = self.store.channel("__announce__")
@@ -500,13 +525,17 @@ class NotificationBot(TimerBot):
         self.store.save_channel("__announce__", channel.id)
         return channel
 
-    async def _refresh_status(self):
-        pass  # Match time is displayed in the category and information card.
-
-    def _start_status_loop(self):
-        # The sidebar changes only with match state or a gateway reconnect.
-        # Discord renders relative times in the permanent information card.
-        pass
+    async def retire_old_layout(self, guild):
+        """One-off move from the per-server channels and timer categories to #servers and
+        SERVER STATS. Runs until a pass finds nothing old left, then never again."""
+        if self.store.channel(OLD_LAYOUT_GONE):
+            return
+        from bot.discord.server_layout import cleanup_legacy_layout, remove_timer_categories
+        finished = await cleanup_legacy_layout(self, guild)
+        finished = await remove_timer_categories(self, guild) and finished
+        if finished:
+            self.store.save_channel(OLD_LAYOUT_GONE, 0)
+            logger.info("The old channel layout is gone; that clean-up won't run again")
 
     async def refresh_servers(self):
         record = self.store.channel("servers")
@@ -514,8 +543,7 @@ class NotificationBot(TimerBot):
             return
         try:
             message = self._server_channel.get_partial_message(record["info"])
-            await message.edit(embeds=[servers_embed(self), rules_embed(self)],
-                               allowed_mentions=discord.AllowedMentions.none())
+            await message.edit(view=servers_card(self), allowed_mentions=discord.AllowedMentions.none())
             self._dirty_cards.clear()
         except discord.HTTPException:
             logger.exception("Could not refresh the servers card; retry pending")
@@ -532,10 +560,9 @@ class NotificationBot(TimerBot):
                 except Exception:
                     logger.exception("Announcement retry pending for %s", row["server"])
             if time.monotonic() - cleaned >= 300:
-                from bot.discord.server_layout import cleanup_legacy_layout
                 guild = self.get_guild(self.config.guild_id)
                 if guild:
-                    await cleanup_legacy_layout(self, guild)
+                    await self.retire_old_layout(guild)
                 cleaned = time.monotonic()
             if time.monotonic() - swept >= 3600:
                 from bot.discord.link_review import prune_handled
@@ -574,12 +601,14 @@ class NotificationBot(TimerBot):
         after = datetime.fromtimestamp(row["queued"] - 5, timezone.utc)
         message = None
         async for candidate in channel.history(limit=None, after=after):
-            if candidate.author.id == self.user.id and any(
+            if candidate.author.id == self.user.id and (any(
                 e.timestamp is not None
                 and int(e.timestamp.timestamp()) == int(row["started"])
                 and e.title in (ping_title(row["name"]), f"🟢 {row['name']} — match started")
                 for e in candidate.embeds
-            ):
+            ) or (look.marked(candidate, PING_MARK)
+                  and f"Started <t:{int(row['started'])}:R>" in look.message_text(candidate)
+                  and f"## {ping_title(row['name'])}" in look.message_text(candidate))):
                 message = candidate
                 break
         if message is None:
@@ -587,22 +616,16 @@ class NotificationBot(TimerBot):
                 self.store.finish(row)
                 return
             text = (MATCH_PING.get("text") or PING_TEXT).replace("{server}", row["name"])
-            embed = discord.Embed(
-                title=ping_title(row["name"]),
-                description=f"{text}\n"
-                            f"Started <t:{int(row['started'])}:R>.\n\n"
-                            f"Expires <t:{int(row['started'] + ANNOUNCEMENT_TTL)}:R> "
-                            "(30 minutes after match start).",
-                colour=0x2ECC71,
-            )
-            embed.timestamp = datetime.fromtimestamp(int(row["started"]), timezone.utc)
-            embed.set_footer(text="OYB • Match notifications")
             # Only the people who asked for this server's alerts. With no role
             # to mention the card still goes up, quietly, rather than falling
             # back to pinging the whole guild.
             role = self.roles_by_server.get(row["server"]) if MATCH_PING.get("ping", True) else None
+            card = look.card(f"## {ping_title(row['name'])}", f"{text}\nStarted <t:{int(row['started'])}:R>.",
+                             look.small(f"Expires <t:{int(row['started'] + ANNOUNCEMENT_TTL)}:R> "
+                                        "(30 minutes after match start)", "match notifications"),
+                             kind="live", marker=PING_MARK, ping=role.mention if role is not None else None)
             message = await channel.send(
-                content=role.mention if role is not None else None, embed=embed,
+                view=card,
                 allowed_mentions=discord.AllowedMentions(
                     everyone=False, users=False, roles=[role] if role else False,
                     replied_user=False))
@@ -617,18 +640,11 @@ class NotificationBot(TimerBot):
             self.store.finish(row)
 
     async def close(self):
-        await self.match_results.close()
-        await self.live_board.close()
-        await self.mortar_web.close()
+        await self.stop_features()
         for task in self._jobs:
             task.cancel()
         if self._jobs:
             await asyncio.gather(*self._jobs, return_exceptions=True)
-        if self.voice_channel_id and self._desired_live:
-            try:
-                await asyncio.wait_for(self.handle_session_end(), timeout=10)
-            except Exception:
-                logger.exception("Could not clear voice timer during shutdown")
         await super().close()
         # The database stays open until the surrounding runner finishes callbacks.
 

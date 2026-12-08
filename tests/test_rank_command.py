@@ -48,11 +48,8 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         return role
 
     async def test_guild_registration_and_command_contract(self):
-        self.assertEqual(self.command.tree.get_command('rank',guild=discord.Object(id=1)).name,'rank')
+        self.assertEqual(self.command.command.name,'rank')
         self.assertEqual(len(self.command.command.checks),1)
-        with patch.object(self.command.tree,'sync',new=AsyncMock()) as sync:
-            await self.command.register()
-            self.assertEqual(sync.await_args.kwargs['guild'].id,1)
 
     async def test_full_bot_startup_hook_registers_and_closes_cleanly(self):
         import main  # Verify the production entry point and its imports too.
@@ -60,10 +57,13 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         from bot.notification_config import NotificationConfig
         bot = NotificationBot(NotificationConfig('not-a-real-token',1,(),str(Path(self.tmp.name)/'notification.db')))
         try:
-            with patch.object(bot.rank_command.tree,'sync',new=AsyncMock()) as sync:
+            with patch.object(bot.tree,'sync',new=AsyncMock()) as sync:
                 await bot.setup_hook()
                 await bot._jobs[0]
                 sync.assert_awaited_once()
+                self.assertEqual(sync.await_args.kwargs['guild'].id,1)
+                self.assertEqual({c.name for c in bot.tree.get_commands(guild=bot.guild_object)},
+                                 {'rank','stats','lifetime','mortar','help'})
         finally:
             await bot.close()
             bot.store.close()

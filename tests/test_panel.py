@@ -172,16 +172,6 @@ GB = 1024 ** 3
 
 
 class MemoryTests(unittest.TestCase):
-    def test_verdict_against_fresh_start(self):
-        self.assertEqual(memory.verdict(6 * GB, int(3.2 * GB), 3 * GB)[0], "ok")
-        status, message = memory.verdict(6 * GB, int(5.5 * GB), 3 * GB)
-        self.assertEqual(status, "leak")
-        self.assertIn("Still holding 2.5 GB more than a fresh start", message)
-
-    def test_verdict_without_fresh_start(self):
-        self.assertEqual(memory.verdict(int(1.2 * GB), int(1.5 * GB), 0)[0], "unknown")
-        self.assertEqual(memory.verdict(6 * GB, 3 * GB, 0)[0], "unknown")
-
     def test_reads_proc(self):
         with tempfile.TemporaryDirectory() as root:
             Path(root, "42").mkdir()
@@ -204,7 +194,7 @@ class FakeProcess:
         return dict(self.sample) if self.sample else None
 
 
-class MissionCheckTests(unittest.IsolatedAsyncioTestCase):
+class FreshMemoryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db = PanelDB(":memory:")
         self.addCleanup(self.db.close)
@@ -224,40 +214,6 @@ class MissionCheckTests(unittest.IsolatedAsyncioTestCase):
         await self.manager.refresh_memory(self.state)
         self.assertEqual(self.state.fresh, 0)
 
-    async def test_memory_left_behind_is_flagged(self):
-        await self.manager.refresh_memory(self.state)
-        self.proc.sample["rss"] = 6 * GB
-        await self.manager.start_mission_check("server-1", "gaz")
-        self.assertEqual(self.state.check["before"], 6 * GB)
-        self.proc.sample["rss"] = int(5.5 * GB)
-        self.state.check["started"] -= 1
-        await self.manager.refresh_memory(self.state)
-        self.assertEqual(self.state.check["status"], "leak")
-        entry = self.db.audit()[0]
-        self.assertEqual((entry["username"], entry["action"], entry["ok"]), ("gaz", "mission restart check", 0))
-
-    async def test_memory_cleared(self):
-        await self.manager.refresh_memory(self.state)
-        await self.manager.start_mission_check("server-1", "gaz")
-        self.proc.sample["rss"] = int(3.1 * GB)
-        self.state.check["started"] -= 1
-        await self.manager.refresh_memory(self.state)
-        self.assertEqual(self.state.check["status"], "ok")
-
-    async def test_waits_for_the_mission_to_load(self):
-        self.manager.settle = 180
-        await self.manager.start_mission_check("server-1", "gaz")
-        await self.manager.refresh_memory(self.state)
-        self.assertEqual(self.state.check["status"], "waiting")
-
-    async def test_process_restart_counts_as_cleared(self):
-        await self.manager.start_mission_check("server-1", "gaz")
-        self.proc.sample.update(pid=555)
-        self.state.check["started"] -= 1
-        await self.manager.refresh_memory(self.state)
-        self.assertEqual(self.state.check["status"], "ok")
-        self.assertIn("restarted", self.state.check["message"])
-
     async def test_fresh_reading_survives_a_panel_restart(self):
         await self.manager.refresh_memory(self.state)
         self.proc.sample.update(rss=int(3.5 * GB))
@@ -268,29 +224,6 @@ class MissionCheckTests(unittest.IsolatedAsyncioTestCase):
         self.proc.sample.update(pid=101, age=4000)
         await again.refresh_memory(state)
         self.assertEqual(state.fresh, 0)
-
-    async def test_no_fresh_reading_is_not_a_leak(self):
-        self.proc.sample.update(rss=int(1.2 * GB), age=5000)
-        await self.manager.start_mission_check("server-1", "gaz")
-        self.proc.sample["rss"] = int(1.5 * GB)
-        self.state.check["started"] -= 1
-        await self.manager.refresh_memory(self.state)
-        self.assertEqual(self.state.check["status"], "unknown")
-
-    async def test_a_server_restart_clears_the_warning(self):
-        await self.manager.refresh_memory(self.state)
-        self.proc.sample["rss"] = 6 * GB
-        await self.manager.start_mission_check("server-1", "gaz")
-        self.state.check["started"] -= 1
-        await self.manager.refresh_memory(self.state)
-        self.assertEqual(self.state.check["status"], "leak")
-        self.proc.sample.update(pid=101, rss=3 * GB, age=10)
-        await self.manager.refresh_memory(self.state)
-        self.assertIsNone(self.state.check)
-
-    async def test_no_service_no_check(self):
-        await self.manager.start_mission_check("server-2", "gaz")
-        self.assertIsNone(self.manager.state("server-2").check)
 
 
 ENEMY = "11111111-2222-4333-8444-555555555555"
@@ -772,9 +705,9 @@ class MassTeamkillTests(unittest.TestCase):
 
     def test_mine_spam_goes_to_the_staff_channel_once(self):
         at = now()
-        events = [{"kind": "kill", "at": at + n, "relation": "ENEMY", "killer": BUFORD, "killer_name": "Buford",
-                   "killer_label": "Buford", "victim": person(n), "victim_name": f"V{n}", "damage": "EXPLOSIVE",
-                   "zone": "LFoot", "distance": 2400.0} for n in range(7)]
+        events = [{"kind": "kill", "at": at + n, "relation": "TK" if n == 4 else "ENEMY", "killer": BUFORD,
+                   "killer_name": "Buford", "killer_label": "Buford", "victim": person(n), "victim_name": f"V{n}",
+                   "damage": "EXPLOSIVE", "zone": "LFoot", "distance": 2400.0} for n in range(7)]
         self.manager.check(self.manager.states["one"], events)
         alerts = self.db.staff_alerts()
         self.assertEqual(len(alerts), 1)
@@ -783,6 +716,18 @@ class MassTeamkillTests(unittest.TestCase):
         sus = [r for r in self.db.feed("one") if r["kind"] == "sus"]
         self.assertEqual(len(sus), 1)
         self.assertIn("7 players", sus[0]["text"])
+        self.assertEqual(alerts[0]["quiet"], 1)
+
+    def test_mines_reach_discord_once_teammates_die(self):
+        at = now()
+        mine = lambda n, relation: {"kind": "kill", "at": at + n, "relation": relation, "killer": BUFORD,
+                                    "killer_name": "Buford", "killer_label": "Buford", "victim": person(n),
+                                    "victim_name": f"V{n}", "damage": "EXPLOSIVE", "zone": "LFoot", "distance": 300.0}
+        state = self.manager.states["one"]
+        self.manager.check(state, [mine(n, "ENEMY") for n in range(5)])
+        self.manager.check(state, [mine(5, "TK")])
+        self.manager.check(state, [mine(6, "TK"), mine(7, "TK")])
+        self.assertEqual([a["quiet"] for a in self.db.staff_alerts()[::-1]], [1, 0])
 
     def test_mine_alerts_have_their_own_switch(self):
         self.db.publish_discord_doc("staffalerts", json.dumps({"on": True, "mines_on": False, "mines": 3}), "gaz")
@@ -943,7 +888,7 @@ class AutoPunishTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mines_on_enemies_are_alerted_but_never_punished(self):
         self.settings(mines=3, mines_kick=2, mines_ban=4)
-        events = [self.mine_kill(n, "ENEMY") for n in range(6)]
+        events = [self.mine_kill(n, "ENEMY") for n in range(5)] + [self.mine_kill(5, "TK")]
         for action in self.manager.check(self.state, events):
             await self.manager.auto_punish(self.state, *action)
         self.assertEqual((self.kicked, self.db.active_ban(BUFORD)), ([], None))
@@ -1190,6 +1135,9 @@ class HistoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("3 players were blown up in the same second", html)
         live = await (await self.client.get("/server/server-1/game/logs_2026-09-25_11-00-00")).text()
         self.assertIn("Buford", live)
+        replay = await (await self.client.get("/server/server-1/game/logs_2026-09-25_10-16-32/replay.json")).json()
+        self.assertEqual((replay["saves"], replay["started"] < replay["ended"]), ([], True))
+        self.assertTrue(all(k["to"] for k in replay["kills"]))
         response = await self.client.get("/server/server-1/game/logs_2026-09-25_10-16-32/log")
         self.assertEqual(response.headers["Content-Type"], "application/gzip")
         with tarfile.open(fileobj=io.BytesIO(await response.read())) as tar:
@@ -1596,12 +1544,13 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         token = await self.csrf(f"/player/{identity}")
         await self.client.post(f"/player/{identity}/warn", data={"csrf": token, "reason": "friendly fire"})
         await self.client.post(f"/player/{identity}/warn", data={"csrf": token, "reason": "again"})
-        self.assertEqual(len(self.db.warnings(identity)), 1)
+        self.assertEqual(len(self.db.warnings(identity)), 2)
         self.assertEqual(self.db.audit()[0]["action"], "warned")
         page = await (await self.client.get(f"/player/{identity}")).text()
         self.assertIn("friendly fire", page)
-        warning = self.db.open_warning(identity)["id"]
-        await self.client.post(f"/player/{identity}/warn/{warning}/withdraw", data={"csrf": token})
+        for _ in range(2):
+            warning = self.db.open_warning(identity)["id"]
+            await self.client.post(f"/player/{identity}/warn/{warning}/withdraw", data={"csrf": token})
         self.assertIsNone(self.db.open_warning(identity))
         self.assertEqual(self.db.audit()[0]["action"], "withdrew warning")
 
@@ -1958,8 +1907,9 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         home = await (await self.client.get("/")).text()
         self.assertIn('id="tour"', home)
         self.assertIn("/static/tour.js", home)
-        self.assertIn('data-chapters="Dashboard,Server page,Players,Bans"', home)
+        self.assertIn('data-chapters="Home,Live,Players,Watch"', home)
         self.assertIn("Bans go to an admin", home)
+        self.assertIn('data-next="/live/server-1?tour=1"', home)
         token = await self.csrf("/")
         refused = await self.client.post("/tour/done")
         self.assertEqual(refused.status, 403)
@@ -1967,27 +1917,32 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done.status, 204)
         self.assertNotIn('id="tour"', await (await self.client.get("/")).text())
         self.assertIn('id="tour"', await (await self.client.get("/?tour=1")).text())
-        server = await (await self.client.get("/server/server-1?tour=1")).text()
-        self.assertIn('data-next="/players?tour=1"', server)
+        live = await (await self.client.get("/live/server-1?tour=1")).text()
+        self.assertIn('data-next="/players?tour=1"', live)
         self.assertIn('data-next="/bans?tour=1"', await (await self.client.get("/players?tour=1")).text())
         bans = await (await self.client.get("/bans?tour=1")).text()
-        self.assertIn("data-final", bans)
+        self.assertIn('data-next="/alerts?tour=1"', bans)
         self.assertIn("Banning is for admins", bans)
+        self.assertIn("data-final", await (await self.client.get("/alerts?tour=1")).text())
         self.assertNotIn('id="tour"', await (await self.client.get("/players")).text())
         await self.client.post("/logout", data={"csrf": token})
 
-        self.db.write("UPDATE users SET toured = 1 WHERE username = 'boss'")      # took the first, shorter tour
+        self.db.write("UPDATE users SET toured = 3 WHERE username = 'boss'")      # took the old tour
         await self.login("boss", "boss-password")
         home = await (await self.client.get("/")).text()
-        self.assertIn('data-chapters="Dashboard,Server page,Players,Bans,Data,Admin"', home)
+        self.assertIn('data-chapters="Home,Live,Players,Bans,Watch,', home)
+        self.assertIn(',Admin"', home)
         self.assertIn("You run the place", home)
         bans = await (await self.client.get("/bans?tour=1")).text()
-        self.assertIn('data-next="/data?tour=1"', bans)
-        self.assertNotIn("data-final", bans)
-        self.assertIn('data-next="/settings?tour=1"', await (await self.client.get("/data?tour=1")).text())
+        self.assertIn("1. Who", bans)
+        self.assertIn("<b>Unban</b> lifts it", bans)
+        self.assertNotIn("data-final", await (await self.client.get("/alerts?tour=1")).text())
         settings = await (await self.client.get("/settings?tour=1")).text()
-        self.assertIn("data-final", settings)
-        self.assertIn("Edit access", settings)
+        self.assertIn('data-next="/users?tour=1"', settings)
+        self.assertIn("audit log", settings)
+        users = await (await self.client.get("/users?tour=1")).text()
+        self.assertIn("data-final", users)
+        self.assertIn("Edit access", users)
 
     async def test_welcome_and_guide(self):
         await self.login("mod", "mod-password")
@@ -2090,7 +2045,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.db.add_connections("server-1", [{"identity": HAVOC, "ip": "99.102.29.3", "guid": "", "name": "Havoc", "at": now()}], {})
         await self.login("boss", "boss-password")
         home = await (await self.client.get("/")).text()
-        self.assertIn('<span>Admin</span>', home)
+        self.assertIn('</svg>Admin</a>', home)
         self.assertNotIn('href="/ip-lookup"', home)
         data = await (await self.client.get("/data")).text()
         self.assertIn('<a href="/data" class="on" aria-current="page">Data</a>', data)
@@ -2334,14 +2289,17 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Automatic bans to check", await (await self.client.get("/bans")).text())
         self.assertEqual(self.db.audit()[0]["action"], "kept automatic ban")
 
-    async def test_four_part_menu_and_alerts_page(self):
+    async def test_menu_and_alerts_page(self):
         await self.login("boss", "boss-password")
         self.db.add_staff_alert("server-1", now(), "Base griefing on Server 1", "**Rook** nearby.")
         self.db.add_staff_alert("server-1", now(), "Mass teamkill on Server 1", "**Buford** teamkilled 3.")
         home = await (await self.client.get("/")).text()
-        side = home.split('<nav class="side-nav">')[1].split("</nav>")[0]
-        self.assertEqual([label for label in ("Servers", "Players", "Discord", "Admin", "Bans", "Settings", "Support")
-                          if f"<span>{label}</span>" in side], ["Servers", "Players", "Discord", "Admin"])
+        side = home.split('<nav class="bar-nav" aria-label="Menu">')[1].split("</nav>")[0]
+        self.assertEqual([label for label in ("Home", "Live", "Players", "Watch", "Servers", "Discord", "Admin", "Bans", "Settings")
+                          if f"</svg>{label}</a>" in side], ["Home", "Live", "Players", "Watch", "Discord", "Admin"])
+        live = await self.client.get("/live", allow_redirects=False)
+        self.assertEqual(live.status, 302)
+        self.assertTrue(live.headers["Location"].startswith("/live/"))
         page = await (await self.client.get("/alerts")).text()
         self.assertIn('<a href="/alerts" class="on" aria-current="page">Alerts</a>', page)
         self.assertIn("Rook nearby.", page)
@@ -2397,6 +2355,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(doc, {"on": True, "count": 4, "seconds": 90, "ping_role": "Admin", "mines_on": False,
                                "mines": 8, "mines_ping_role": "Ticket Manager", "tk_kick": 5, "tk_ban": 8,
                                "tk_ban_length": 0, "mines_kick": 0, "mines_ban": 10, "mines_ban_length": 604800,
+                               "warn_kick": 0, "warn_ban": 0, "warn_ban_length": 86400,
                                # Not sent by this form, so the stacked loadout and exploit parts keep their defaults.
                                "loadout_on": True, "loadout_scopes": 5, "loadout_morphine": 20,
                                "loadout_ping_role": "", "loadout_kick": False, "loadout_ban": False,
@@ -2408,7 +2367,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('name="tk_kick_on" checked', page)
         self.assertIn('name="tk_ban_on" checked', page)
         self.assertNotIn('name="mines_kick_on" checked', page)
-        self.assertIn('name="xp_gain" type="number" min="100" max="100000" value="1000"', page)
+        self.assertIn('name="xp_gain" type="number" min="100" max="100000" value="2500"', page)
         self.assertIn('name="evasion_on" checked', page)
         self.assertIn('name="mines_ban_on" checked', page)
         self.assertIn('<option value="0" selected>Permanent</option>', page)
@@ -2695,6 +2654,16 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Up, last 24h", html)
         self.assertIn("online", html)
 
+    async def test_builds_page_reads_the_newest_save(self):
+        await self.login("boss", "boss-password")
+        self.assertIn("No autosave read", await (await self.client.get("/server/server-1/builds")).text())
+        self.db.add_save("server-1", 100, 1000, 0, {"base": {"b": {"name": "Le Moule", "x": 0.0, "z": 0.0}},
+                                                    "build": {"s": {"kind": "structure", "author": HAVOC, "x": 10.0, "z": 0.0,
+                                                                    "name": "E_GuardTower_S_USSR_01", "progress": 1.0, "at": 900}}})
+        html = await (await self.client.get("/server/server-1/builds")).text()
+        self.assertIn("Guard tower", html)
+        self.assertIn("Le Moule", html)
+
     async def test_actions_raise_alerts(self):
         self.manager.alerts = FakeAlerts()
         await self.login("boss", "boss-password")
@@ -2739,33 +2708,27 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.db.add_connections("server-1", [{"identity": identity, "name": name, "ip": ip, "guid": "",
                                               "at": at or now()}], {})
 
-    async def test_ip_ban_kicks_alts(self):
+    async def test_a_new_account_on_a_banned_ip_is_only_flagged(self):
         self.connect(HAVOC, "Sgt Havoc", "203.0.113.7")
         await self.login("boss", "boss-password")
         token = await self.csrf("/bans")
         html = await (await self.client.post("/bans", data={"csrf": token, "identity": HAVOC, "name": "Sgt Havoc",
                                                              "reason": "cheating", "duration": "0", "ip": "1"})).text()
         self.assertIn("IP banned 1 address", html)
-        self.assertIn("Banned 1 account", html)
         rook = SAMPLE_PLAYERS[1]
         self.connect(rook[2], rook[1], "203.0.113.7")
         state = self.manager.state("server-1")
         await self.manager.refresh_players(state)
         await self.manager.enforce_ip_bans(state)
-        for _ in range(100):
-            if f"#kick {rook[0]}" in self.fake.commands and self.db.audit()[0]["action"] == "IP ban":
-                break
-            await asyncio.sleep(0.02)
-        self.assertIn(f"#kick {rook[0]}", self.fake.commands)
-        self.assertIn(rook[2], self.fake.bans)
-        self.assertIn("same IP as Sgt Havoc", self.db.active_ban(rook[2])["reason"])
+        self.assertNotIn(f"#kick {rook[0]}", self.fake.commands)
+        self.assertIsNone(self.db.active_ban(rook[2]))
         entry = self.db.audit()[0]
-        self.assertEqual((entry["username"], entry["action"], entry["target"]), ("panel", "IP ban", "Pte Rook"))
-        kicks = self.fake.commands.count(f"#kick {rook[0]}")
+        self.assertEqual((entry["username"], entry["action"], entry["target"]), ("panel", "same IP as banned", "Pte Rook"))
+        alerts = len(self.db.audit())
         await self.manager.enforce_ip_bans(state)
-        self.assertEqual(self.fake.commands.count(f"#kick {rook[0]}"), kicks)
+        self.assertEqual(len(self.db.audit()), alerts)
 
-    async def test_a_join_from_a_banned_ip_is_banned_as_the_log_is_read(self):
+    async def test_a_join_from_a_banned_ip_is_flagged_as_the_log_is_read(self):
         ban = self.db.add_ban(HAVOC, "Sgt Havoc", "cheating", "boss")
         self.db.add_ip_bans(ban, ["203.0.113.7"])
         rook = SAMPLE_PLAYERS[1]
@@ -2779,13 +2742,11 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
                 return [self.event], {"console.log": 10}
 
         state = self.manager.state("server-1")
-        await self.manager.read_logs(state, Reader({**join, "at": now() - 3600}))
-        self.assertIsNone(self.db.active_ban(rook[2]))
         await self.manager.read_logs(state, Reader(join))
-        self.assertIn("same IP as Sgt Havoc", self.db.active_ban(rook[2])["reason"])
-        self.assertIn(rook[2], self.fake.bans)
+        self.assertIsNone(self.db.active_ban(rook[2]))
+        self.assertNotIn(rook[2], self.fake.bans)
         entry = self.db.audit()[0]
-        self.assertEqual((entry["username"], entry["action"], entry["target"]), ("panel", "IP ban", "Pte Rook"))
+        self.assertEqual((entry["username"], entry["action"], entry["target"]), ("panel", "same IP as banned", "Pte Rook"))
 
     async def test_a_ban_the_game_refuses_is_not_counted_as_sent_or_retried_every_poll(self):
         original = self.fake.reply
@@ -3161,7 +3122,7 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         page = await (await self.client.get("/server/server-1")).text()
         self.assertIn('<a href="/player/id-gaz">GazLagom</a> killed', page)
         self.assertNotIn('/player/id-gaz">Sgt_Burd', page)
-        self.assertIn('class="ctl-panel" data-expand', page)
+        self.assertIn('class="ctl-panel roster" data-expand', page)
         part = await (await self.client.get("/server/server-1/feed.part")).text()
         self.assertIn('<a href="/player/id-gaz">GazLagom</a>', part)
 

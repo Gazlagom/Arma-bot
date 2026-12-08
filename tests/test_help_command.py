@@ -5,20 +5,22 @@ from unittest.mock import AsyncMock, Mock
 import discord
 from discord import app_commands
 
+from bot.discord import look
 from bot.discord.help_command import HelpCommand, HelpView, pages
+from bot.core import OybBot
 from bot.discord.rank_command import RankCommand
 
 
 class PageTests(unittest.TestCase):
     def test_an_overview_then_a_page_for_every_command_in_order(self):
         found = pages({"mortar": "mortar text", "rank": "rank text", "stats": "stats text", "help": "help text"})
-        self.assertEqual([e.title for e in found], ["OYB BOT COMMANDS", "/rank", "/stats", "/mortar", "/help"])
+        self.assertEqual([e.title for e in found], ["OYB bot commands", "/rank", "/stats", "/mortar", "/help"])
         self.assertIn("**/rank**: rank text", found[0].description)
-        self.assertIn("Page 3/5", found[2].footer.text)
+        self.assertIn("Page 3 of 5", found[2].footer)
 
     def test_a_command_that_is_not_registered_has_no_page(self):
         found = pages({"rank": "r", "help": "h"})
-        self.assertEqual([e.title for e in found], ["OYB BOT COMMANDS", "/rank", "/help"])
+        self.assertEqual([e.title for e in found], ["OYB bot commands", "/rank", "/help"])
 
     def test_a_command_with_no_written_page_still_gets_its_own_description(self):
         found = pages({"rank": "r", "newthing": "Does a new thing"})
@@ -39,38 +41,43 @@ class ViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(view.next.disabled)
         interaction = SimpleNamespace(response=SimpleNamespace(edit_message=AsyncMock()))
         await view.next.callback(interaction)
-        self.assertIs(interaction.response.edit_message.await_args.kwargs["embed"], embeds[1])
+        shown = lambda: look.view_text(interaction.response.edit_message.await_args.kwargs["view"])
+        self.assertIn("## /rank", shown())
         await view.next.callback(interaction)
         self.assertTrue(view.next.disabled)
         self.assertFalse(view.previous.disabled)
         await view.next.callback(interaction)
-        self.assertIs(interaction.response.edit_message.await_args.kwargs["embed"], embeds[2])
+        self.assertIn("## /help", shown())
         await view.previous.callback(interaction)
-        self.assertIs(interaction.response.edit_message.await_args.kwargs["embed"], embeds[1])
+        self.assertIn("## /rank", shown())
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.bot = discord.Client(intents=discord.Intents.default())
+        self.bot = OybBot(1)
         self.bot.config = SimpleNamespace(guild_id=1)
         self.bot.rank_command = RankCommand(self.bot)
         self.help = HelpCommand(self.bot)
+        self.bot.feature("ranks", slash=(self.bot.rank_command.command,))
+        self.bot.feature("help", slash=(self.help.command,))
+        await self.bot.load_features()
 
     async def asyncTearDown(self):
         await self.bot.close()
 
     async def test_help_is_registered_and_lists_the_commands_that_are(self):
-        tree, guild = self.bot.rank_command.tree, self.bot.rank_command.guild
-        self.assertIsNotNone(tree.get_command("help", guild=guild))
+        self.assertIsNotNone(self.bot.tree.get_command("help", guild=self.bot.guild_object))
         self.assertEqual(set(self.help.commands()), {"rank", "help"})
+        await self.bot.remove_cog("ranks")                  # a feature switched off leaves /help's list
+        self.assertEqual(set(self.help.commands()), {"help"})
 
     async def test_help_answers_privately_with_the_first_page(self):
         interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock()))
         await self.help.show(interaction)
         sent = interaction.response.send_message.await_args.kwargs
         self.assertTrue(sent["ephemeral"])
-        self.assertEqual(sent["embed"].title, "OYB BOT COMMANDS")
-        self.assertIsInstance(sent["view"], HelpView)
+        self.assertIn("## OYB bot commands", look.view_text(sent["view"]))
+        self.assertIsInstance(sent["view"].inner, HelpView)
 
     async def test_a_cooldown_is_explained(self):
         interaction = SimpleNamespace(response=SimpleNamespace(send_message=AsyncMock(), is_done=Mock(return_value=False)))

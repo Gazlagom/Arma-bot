@@ -69,13 +69,12 @@ on `127.0.0.1`. Caddy sits in front and gives it a domain with HTTPS.
   To see what a log would have flagged, without touching the panel:
   `.venv/bin/python dev/scan_sus.py path/to/console.log` (add
   `--set same_second=4` to try a different limit).
-- **Server controls**: restart mission, RCON shutdown, and start / stop /
-  restart of the systemd service when `service` is set.
-- **Memory check**: each server's memory on the dashboard and server page. A
-  few minutes after a full server restart the panel notes what a clean server
-  uses. After **Restart mission** it checks again once the new mission has
-  loaded and warns if the old mission's memory wasn't let go, meaning it's time
-  for a full **Restart server**. Needs `service` set for that server.
+- **Server controls**: power, new game and delete through AMP (Server
+  manager).
+- **Memory**: each server's memory on the dashboard and server page. A few
+  minutes after a full server restart the panel notes what a clean server uses,
+  so the Health tab shows how much more it holds now. Needs `service` set for
+  that server.
 - **Health**: uptime over the last day and week, crashes (the server program
   ending without anyone pressing a button), recent starts and stops, and a
   24-hour memory graph. Needs `service` set for that server.
@@ -287,6 +286,18 @@ person under Edit access. On the box:
 ```
 cd ~/Arma-bot && .venv/bin/python -m panel role YOURNAME manager
 ```
+
+## Talking to staff
+
+- **Staff notices** (Admin → Settings): a manager writes a message and picks
+  who it's for. Each person gets it as a pop-up the next time they open the
+  panel, until they press Got it. The page shows who has read it and who hasn't.
+- **Staff rules** (your name, top right → Staff rules): every staff member can
+  read them, managers edit them. Saving can send everyone a pop-up saying what
+  changed.
+- **Staff activity** (Admin → Data): for managers. Each admin's last visit, days
+  on the panel, and bans, kicks, warnings and notes over 7, 30 or 90 days.
+  Anyone not seen for 14 days is marked quiet.
 
 ## Day to day
 
