@@ -1,4 +1,6 @@
+import json
 import re
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +13,8 @@ class Target(SimpleNamespace):
     __hash__ = object.__hash__
 
 from bot.discord import look
-from bot.discord.dev_guide import CARDS, PAGES, DevGuide, guide_card, lock, page
+from bot.discord.dev_guide import AI_FILE, CARDS, OPEN_FOR, PAGES, PARTS, PATH, DevGuide, guide_card, lock, note_opened, opened, page, tell
+from bot.storage.notification_store import NotificationStore
 
 
 class DevGuideTests(unittest.IsolatedAsyncioTestCase):
@@ -25,12 +28,13 @@ class DevGuideTests(unittest.IsolatedAsyncioTestCase):
         self.channel.edit = AsyncMock(side_effect=lambda overwrites, reason: setattr(self.channel, "overwrites", overwrites))
         self.everyone, self.me = Target(name="@everyone"), Target(name="bot")
         self.dev = Target(name="OYB Dev")
-        guild = SimpleNamespace(get_channel=Mock(return_value=self.channel), fetch_channel=AsyncMock(),
+        guild = SimpleNamespace(id=1, get_channel=Mock(return_value=self.channel), fetch_channel=AsyncMock(),
                                 roles=[self.everyone, self.dev], default_role=self.everyone, me=self.me,
                                 create_role=AsyncMock())
         self.guild = guild
         self.bot = SimpleNamespace(user=SimpleNamespace(id=5), config=SimpleNamespace(guild_id=1),
-                                   get_guild=Mock(return_value=guild), wait_until_ready=AsyncMock())
+                                   get_guild=Mock(return_value=guild), wait_until_ready=AsyncMock(),
+                                   store=Mock())
 
     def replay(self):
         async def cursor():
@@ -53,7 +57,7 @@ class DevGuideTests(unittest.IsolatedAsyncioTestCase):
         view = self.channel.send.await_args.kwargs["view"]
         self.assertIn("start here", look.view_text(view))
         ids = [item.custom_id for item in view.walk_children() if isinstance(item, discord.ui.Button)]
-        self.assertEqual(ids, [f"oyb:dev:{key}" for key in PAGES])
+        self.assertEqual(ids, [f"oyb:dev:{key}" for key in (*PAGES, "guide")])
 
     async def test_the_old_separate_cards_are_taken_down(self):
         for mark in (7124, 7125, 7126):
@@ -75,6 +79,73 @@ class DevGuideTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Unlisted", look.view_text(reply.await_args.kwargs["view"]))
         other = SimpleNamespace(type=discord.InteractionType.component, data={"custom_id": "oyb:w:link"})
         self.assertFalse(await DevGuide(self.bot).handle(other))
+
+    async def press(self, key):
+        reply = AsyncMock()
+        press = SimpleNamespace(type=discord.InteractionType.component, data={"custom_id": f"oyb:dev:{key}"},
+                                response=SimpleNamespace(send_message=reply))
+        self.assertTrue(await DevGuide(self.bot).handle(press))
+        self.assertTrue(reply.await_args.kwargs["ephemeral"])
+        return reply.await_args
+
+    @staticmethod
+    def keys(view):
+        return [i.custom_id.split(":")[-1] for i in view.walk_children() if isinstance(i, discord.ui.Button)]
+
+    async def test_next_walks_the_whole_learn_path_in_order(self):
+        self.assertEqual(self.keys((await self.press("learn")).kwargs["view"]), list(PARTS))
+        order = list(PATH)
+        for key, after in zip(order, order[1:] + [None]):
+            keys = self.keys((await self.press(key)).kwargs["view"])
+            self.assertEqual([k for k in keys if k in PATH], [after] if after else [])
+            self.assertIn("learn", keys)
+
+    async def test_the_ai_file_is_handed_out(self):
+        self.assertIn("file", self.keys(opened("setup")))
+        self.assertTrue(AI_FILE.is_file())
+        self.assertEqual((await self.press("file")).kwargs["file"].filename, "AGENTS.md")
+
+    async def test_the_guide_opens_for_the_dev_role_only(self):
+        opened_window = SimpleNamespace(resource=SimpleNamespace(id="i-1"))
+        response = SimpleNamespace(launch_activity=AsyncMock(return_value=opened_window), send_message=AsyncMock())
+        press = SimpleNamespace(type=discord.InteractionType.component, data={"custom_id": "oyb:dev:guide"},
+                                response=response, user=SimpleNamespace(roles=[self.everyone]))
+        with tempfile.TemporaryDirectory() as root, \
+                patch("bot.discord.dev_guide.panel_bridge", return_value=str(Path(root, "panel_bridge.json"))):
+            noted = Path(root, "dev_guide_open.json")
+            await DevGuide(self.bot).handle(press)
+            response.launch_activity.assert_not_awaited()
+            self.assertTrue(response.send_message.await_args.kwargs["ephemeral"])
+            press.user.roles.append(self.dev)
+            response.launch_activity.side_effect = discord.HTTPException(Mock(status=400, reason="no"), "not an activity")
+            await DevGuide(self.bot).handle(press)
+            self.assertFalse(noted.exists())
+            response.launch_activity.side_effect = None
+            await DevGuide(self.bot).handle(press)
+            self.assertEqual(list(json.loads(noted.read_text())), ["i-1"])
+            note_opened("i-2", now=json.loads(noted.read_text())["i-1"] + OPEN_FOR + 1)
+            self.assertEqual(list(json.loads(noted.read_text())), ["i-2"])
+
+    async def test_a_changed_guide_tags_the_named_people_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = NotificationStore(Path(root, "state.sqlite3"))
+            self.addCleanup(store.close)
+            channel = SimpleNamespace(send=AsyncMock())
+            with patch("bot.discord.dev_guide.dev_update_pings", return_value=[]):
+                await tell(channel, store, 1)
+            channel.send.assert_not_awaited()
+            with patch("bot.discord.dev_guide.dev_update_pings", return_value=[11, 22]):
+                await tell(channel, store, 1)
+                await tell(channel, store, 1)
+                channel.send.assert_awaited_once()
+                sent = channel.send.await_args.kwargs
+                self.assertIn("<@11> <@22>", look.view_text(sent["view"]))
+                self.assertIn("guide is ready", look.view_text(sent["view"]))
+                self.assertEqual([who.id for who in sent["allowed_mentions"].users], [11, 22])
+                with patch("bot.discord.dev_guide.version", return_value="changed"):
+                    await tell(channel, store, 1)
+            self.assertEqual(channel.send.await_count, 2)
+            self.assertIn("has been updated", look.view_text(channel.send.await_args.kwargs["view"]))
 
     async def test_only_the_dev_role_and_the_bot_can_see_the_channel(self):
         self.channel.overwrites = {Target(name="Staff"): discord.PermissionOverwrite(view_channel=True)}
@@ -112,7 +183,7 @@ class DevGuideTests(unittest.IsolatedAsyncioTestCase):
         for path in Path("bot").rglob("*.py"):
             if path.name != "dev_guide.py":
                 used |= {int(n) for n in re.findall(r"\b(7[01]\d\d)\b", path.read_text())}
-        views = [guide_card()] + [page(mark) for _, _, mark in PAGES.values()]
+        views = [guide_card()] + [opened(key) for key in (*PAGES, *PATH)]
         for mark, *_ in CARDS:
             self.assertNotIn(mark, used)
         for view in views:

@@ -24,6 +24,7 @@ from bot.discord.ban_roles import length_text
 from bot.mortar.calibration import calibration, image_path, tile_path
 from bot.mortar import heights
 from bot.web import server as mortar_server
+from bot.web.sessions import Sessions
 from bot.mortar.solution import OUT_OF_RANGE, apply_wind, bearing, parse_grid, profiles
 from bot.mortar.wind import Wind
 
@@ -290,6 +291,8 @@ def server_or_404(request, server_id):
     return state
 
 
+# Set on a request whose page Discord is allowed to frame.
+FRAMED = "framed"
 SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
@@ -311,7 +314,8 @@ async def security(request, handler):
         if took > 1:
             log.warning("slow page: %s took %.1fs", request.path, took)
     for name, value in SECURITY_HEADERS.items():
-        response.headers.setdefault(name, value)
+        if name != "X-Frame-Options" or not request.get(FRAMED):
+            response.headers.setdefault(name, value)
     return response
 
 
@@ -323,6 +327,9 @@ SITE_FILES = ("/static/site.css", "/static/site.js", "/static/site/oyb-logo.jpg"
 async def public_site(request, handler):
     """On the public domain only the website exists; everywhere else the
     panel asks search engines to stay away."""
+    guide = request.app[CONFIG].guide_host
+    if guide and request.host.split(":")[0].lower() == guide:
+        return await dev_guide_host(request)
     if site.is_site_host(request.host, request.app[CONFIG].site_hosts):
         if request.method == "GET" and request.path == "/":
             return site_page(request)
@@ -2821,6 +2828,62 @@ async def site_mortar(request):
     if method == "POST" and parts == ["calculate"]:
         return await mortar_answer(request)
     raise web.HTTPNotFound(text="Not found.")
+
+
+# Kept out of static/, which the panel gives to anyone.
+DEV_GUIDE = HERE / "dev_guide"
+DEV_GUIDE_FILES = {"guide.css": (DEV_GUIDE, "text/css"), "guide.js": (DEV_GUIDE, "application/javascript"),
+                   "icon.jpg": (DEV_GUIDE, "image/jpeg"), "oyb.webp": (DEV_GUIDE, "image/webp"),
+                   "AGENTS.md": (HERE.parent / "assets" / "dev", "text/plain"),
+                   "Display.ttf": (HERE.parent / "assets" / "rank-card" / "fonts", "font/ttf")}
+# Shown inside Discord and nowhere else. The lessons move and colour things as you try them, which needs inline styles.
+DEV_GUIDE_CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'; "
+                 "frame-ancestors https://discord.com https://*.discord.com https://discordapp.com https://*.discordapp.com")
+
+
+DEV_GUIDE_OPEN_FOR = 12 * 3600
+DEV_GUIDE_TRIES = 16
+DEV_GUIDE_PASSES = Sessions(DEV_GUIDE_OPEN_FOR)
+
+
+def dev_guide_opened(request, instance):
+    """Did the bot open this Discord window for someone with the OYB Dev role?"""
+    try:
+        opened = json.loads(Path(request.app[CONFIG].oyb_data, "dev_guide_open.json").read_text())
+        return bool(instance) and now() - opened.get(instance, 0) < DEV_GUIDE_OPEN_FOR
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
+async def dev_guide_host(request):
+    """The guide's own address, which Discord opens. Only the guide and the public API are on it, and
+    the guide only for a window the bot opened. Its files sit behind a pass handed out with the page."""
+    path = request.path
+    if path == "/api/v1" or path.startswith("/api/v1/"):
+        return site_api(request)
+    if request.method != "GET":
+        raise web.HTTPNotFound(text="Not found.")
+    request[FRAMED] = True
+    if path == "/robots.txt":
+        return web.Response(text="User-agent: *\nDisallow: /\n")
+    if path == "/":
+        instance = request.query.get("instance_id", "")
+        # Discord can load the page a moment before the bot has written the window down.
+        for _ in range(DEV_GUIDE_TRIES if instance else 0):
+            if dev_guide_opened(request, instance):
+                break
+            await asyncio.sleep(0.25)
+        if not dev_guide_opened(request, instance):
+            return web.Response(text="Open this from the Guide button in the OYB dev channel on Discord.", status=403,
+                                headers={"Content-Security-Policy": DEV_GUIDE_CSP})
+        page = (DEV_GUIDE / "guide.html").read_text(encoding="utf-8").replace("__PASS__", DEV_GUIDE_PASSES.open())
+        return web.Response(text=page, content_type="text/html",
+                            headers={"Content-Security-Policy": DEV_GUIDE_CSP, "Cache-Control": "no-store"})
+    parts = path.split("/")[1:]
+    if len(parts) != 3 or parts[0] != "g" or not DEV_GUIDE_PASSES.valid(parts[1]) or parts[2] not in DEV_GUIDE_FILES:
+        raise web.HTTPNotFound(text="Not found.")
+    folder, kind = DEV_GUIDE_FILES[parts[2]]
+    return web.FileResponse(folder / parts[2], headers={"Content-Type": kind, "Cache-Control": "private, max-age=3600"})
 
 
 async def mortar_answer(request):
