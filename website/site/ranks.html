@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rank progression · OYB Gaming</title>
+<meta name="description" content="Rank progression is temporarily hidden.">
+<meta name="theme-color" content="#09090b">
+<link rel="icon" href="/img/oyb-icon.png" type="image/png">
+<link rel="preload" href="/fonts/Display.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="/css/site.css">
+<script src="/js/common.js" defer></script>
+<script src="/js/ranks.js" defer></script>
+</head>
+<body class="page-ranks">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-bar" id="site-bar"></header>
+<main id="main">
+<!-- Rank content is kept for when the feature returns. -->
+<section class="masthead" id="ranks-unavailable">
+  <div class="wrap"><h1>Rank progression</h1><p class="lead">Rank progression is temporarily hidden.</p><p class="more"><a href="/players">See the leaderboard</a></p></div>
+</section>
+<div id="rank-content" hidden>
+<section class="masthead">
+  <div class="wrap">
+    <p class="crumbs"><a href="/">Home</a> <span aria-hidden="true">/</span> <a href="/players">Players</a> <span aria-hidden="true">/</span> Ranks</p>
+    <p class="tag">Rank progression</p>
+    <h1 id="page-title">Earn your rank</h1>
+    <p class="lead">Nobody hands out ranks. You earn XP by turning up and playing on OYB servers, and the XP carries you up the ladder.</p>
+  </div>
+</section>
+<nav class="jump" aria-label="On this page"><div class="wrap">
+  <a href="#xp"><b>01</b> How XP works</a><a href="#ladder"><b>02</b> The ladder</a><a href="#progress"><b>03</b> Progress</a>
+</div></nav>
+<section class="band" id="xp" aria-labelledby="xp-title">
+  <div class="wrap two">
+    <header class="section-head"><p class="tag">01</p><h2 id="xp-title">How XP works</h2><p>Time on the servers is the steady one. Fighting and chatting add to it.</p></header>
+    <ul class="xp-list" id="xp-list"></ul>
+  </div>
+</section>
+<section class="band" id="ladder" aria-labelledby="ladder-title">
+  <div class="wrap">
+    <header class="section-head"><p class="tag">02</p><h2 id="ladder-title">The ladder</h2>
+      <p>Pick a side in the Discord (US, USSR or FIA) and you start at Renegade and climb from there. Until you pick one, you stay a Renegade however much XP you have.</p></header>
+    <p class="stale" data-stale hidden>Couldn't load the ranks just now.</p>
+    <ol class="ladder" id="ladder-list"></ol>
+  </div>
+</section>
+<section class="band" id="progress" aria-labelledby="progress-title">
+  <div class="wrap two">
+    <header class="section-head"><p class="tag">03</p><h2 id="progress-title">Check your progress</h2></header>
+    <div>
+    <ol class="steps">
+      <li><b>Link your game account</b> in the Discord. An admin approves it.</li>
+      <li><b>Pick your side</b>: US, USSR or FIA.</li>
+      <li>Use <b>/rank</b> in the Discord for your rank card, or <b>/stats</b> and <b>/lifetime</b> for your numbers.</li>
+    </ol>
+    <p><a class="button outline" href="/players"><svg viewBox="0 0 24 24" aria-hidden="true" class="line"><path d="M8 4h8v5a4 4 0 0 1-8 0V4ZM8 6H4.5a3 3 0 0 0 3.5 4M16 6h3.5a3 3 0 0 1-3.5 4M12 13v4M8 20h8M9.5 17h5"/></svg> See the leaderboard</a>
+      <a class="button primary" data-discord href="https://discord.gg/oyb" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M20.3 4.4A19.6 19.6 0 0 0 15.4 3l-.6 1.3a18 18 0 0 0-5.6 0L8.6 3a19.5 19.5 0 0 0-4.9 1.5C.6 9.1-.3 13.6.1 18a19.8 19.8 0 0 0 6 3l1.3-2a12.7 12.7 0 0 1-2-1l.5-.4a14 14 0 0 0 12.2 0l.5.4-2 1 1.3 2a19.7 19.7 0 0 0 6-3c.5-5.1-.8-9.6-3.6-13.6ZM8 15.3c-1.2 0-2.2-1.1-2.2-2.4S6.8 10.4 8 10.4s2.2 1.1 2.2 2.5-1 2.4-2.2 2.4Zm8 0c-1.2 0-2.2-1.1-2.2-2.4s1-2.5 2.2-2.5 2.2 1.1 2.2 2.5-1 2.4-2.2 2.4Z"/></svg> Join Discord</a></p>
+    </div>
+  </div>
+</section>
+</div>
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+</body>
+</html>

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leaderboard · OYB Gaming</title>
+<meta name="description" content="OYB Arma Reforger leaderboard: kills, deaths and K/D for linked players, this week and all time.">
+<meta name="theme-color" content="#09090b">
+<link rel="icon" href="/img/oyb-icon.png" type="image/png">
+<link rel="preload" href="/fonts/Display.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="/css/site.css">
+<script src="/js/common.js" defer></script>
+<script src="/js/players.js" defer></script>
+</head>
+<body class="page-players">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-bar" id="site-bar"></header>
+<main id="main">
+<section class="masthead">
+  <div class="wrap">
+    <p class="crumbs"><a href="/">Home</a> <span aria-hidden="true">/</span> Players</p>
+    <p class="tag">Leaderboard</p>
+    <h1 id="page-title">This week's leaders</h1>
+    <p class="lead">Player kills and deaths on OYB servers. Linked players only: link your game account in the Discord to get on the board.</p>
+  </div>
+</section>
+<section class="band">
+  <div class="wrap">
+    <div class="board-bar">
+      <nav class="tabs" aria-label="Board"><a href="/players" id="tab-weekly">This week</a><a href="/players?board=lifetime" id="tab-lifetime">All time</a></nav>
+      <form class="board-search" action="/players" role="search">
+        <input type="hidden" name="board" id="board-kind" value="weekly">
+        <label class="visually-hidden" for="q">Search players</label>
+        <input id="q" name="q" placeholder="Search by name" maxlength="40" autocomplete="off">
+        <button class="button small">Search</button>
+      </form>
+    </div>
+    <p class="stale" data-stale hidden>The leaderboard isn't available right now. Check back soon.</p>
+    <div id="board"></div>
+    <p class="note">Ranked by kills, then fewer deaths. Player-vs-player only: deaths to AI and suicides aren't counted. Refreshes about once a minute.</p>
+    <p class="more" hidden><a href="/ranks">How ranks and XP work <svg viewBox="0 0 24 24" aria-hidden="true" class="line"><path d="M5 12h14M13 6l6 6-6 6"/></svg></a></p>
+  </div>
+</section>
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+</body>
+</html>

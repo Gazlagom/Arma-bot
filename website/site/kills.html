@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kill feed · OYB Gaming</title>
+<meta name="description" content="Every kill on OYB servers, newest first.">
+<meta name="theme-color" content="#09090b">
+<link rel="icon" href="/img/oyb-icon.png" type="image/png">
+<link rel="preload" href="/fonts/Display.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="/css/site.css">
+<script src="/js/common.js" defer></script>
+<script src="/js/kills.js" defer></script>
+</head>
+<body class="page-kills">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-bar" id="site-bar"></header>
+<main id="main">
+<section class="masthead">
+  <div class="wrap">
+    <p class="crumbs"><a href="/">Home</a> <span aria-hidden="true">/</span> Kill feed</p>
+    <p class="tag">Live</p>
+    <h1 id="page-title">Kill feed</h1>
+    <p class="lead">The newest kills on every OYB server. Updates every 15 seconds.</p>
+  </div>
+</section>
+<section class="band">
+  <div class="wrap">
+    <div class="board-bar"><nav class="tabs" aria-label="Server" id="server-tabs"></nav></div>
+    <p class="stale" data-stale hidden>Couldn't reach the kill feed just now. Showing the last kills we had.</p>
+    <ol class="feed" id="feed"></ol>
+  </div>
+</section>
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+</body>
+</html>

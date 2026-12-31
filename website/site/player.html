@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Find a player · OYB Gaming</title>
+<meta name="description" content="Look up any player on OYB servers: playtime, kills, deaths and recent games.">
+<meta name="theme-color" content="#09090b">
+<link rel="icon" href="/img/oyb-icon.png" type="image/png">
+<link rel="preload" href="/fonts/Display.ttf" as="font" type="font/ttf" crossorigin>
+<link rel="stylesheet" href="/css/site.css">
+<script src="/js/common.js" defer></script>
+<script src="/js/player.js" defer></script>
+</head>
+<body class="page-player">
+<a class="skip" href="#main">Skip to content</a>
+<header class="site-bar" id="site-bar"></header>
+<main id="main">
+<section class="masthead">
+  <div class="wrap">
+    <p class="crumbs"><a href="/">Home</a> <span aria-hidden="true">/</span> Players</p>
+    <p class="tag">Player lookup</p>
+    <h1 id="page-title">Find a player</h1>
+    <p class="lead">Search by in-game name or ID to see playtime, kills, deaths and recent games.</p>
+  </div>
+</section>
+<section class="band">
+  <div class="wrap">
+    <form class="board-search" action="/player" role="search">
+      <label class="visually-hidden" for="q">Name or ID</label>
+      <input id="q" name="q" placeholder="Name or ID" maxlength="40" autocomplete="off">
+      <button class="button small">Search</button>
+    </form>
+    <p class="stale" data-stale hidden>Couldn't reach the stats just now. Try again in a minute.</p>
+    <div id="results"></div>
+    <div id="profile"></div>
+  </div>
+</section>
+</main>
+<footer class="site-foot" id="site-foot"></footer>
+</body>
+</html>
