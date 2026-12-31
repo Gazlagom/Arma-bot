@@ -1,0 +1,42 @@
+name: Copy the website
+# Brings site/ from OYB-Gaming/oyb-website into website/site/ here, once an hour or when
+# "Run workflow" is pressed. Only copies when the newest change there was merged by Gazlagom.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+permissions:
+  contents: write
+concurrency: copy-website
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy
+        shell: bash
+        env:
+          WEBSITE_READ_KEY: ${{ secrets.WEBSITE_READ_KEY }}
+        run: |
+          set -euo pipefail
+          api=https://api.github.com/repos/OYB-Gaming/oyb-website
+          get() { curl -fsSL -H "Authorization: Bearer $WEBSITE_READ_KEY" "$@"; }
+          sha=$(get "$api/commits/main" | jq -er .sha)
+          if [ "$(cat website/COPIED_FROM 2>/dev/null || true)" = "$sha" ]; then echo "Already up to date."; exit 0; fi
+          merger=$(get "$api/commits/$sha/pulls" | jq -r --arg sha "$sha" '[.[] | select(.merge_commit_sha == $sha)][0].number // empty' \
+            | while read -r n; do get "$api/pulls/$n" | jq -r '.merged_by.login // empty'; done)
+          if [ "$merger" != Gazlagom ]; then
+            echo "::warning::Not copied: the newest change ($sha) wasn't a pull request merged by Gazlagom."; exit 0
+          fi
+          tmp=$(mktemp -d)
+          get "$api/tarball/$sha" | tar -xz -C "$tmp" --strip-components=1
+          [ -f "$tmp/site/index.html" ] || { echo "::error::site/index.html is missing"; exit 1; }
+          odd=$(find "$tmp/site" ! -type d ! -type f; find "$tmp/site" -type f -size +5M; find "$tmp/site" -name '.*')
+          [ -z "$odd" ] || { echo "::error::Files that don't belong on the site: $odd"; exit 1; }
+          rm -rf website/site && mkdir -p website && cp -r "$tmp/site" website/site
+          echo "$sha" > website/COPIED_FROM
+          git add -A website
+          git -c user.name=Gazlagom -c user.email=327911930+Gazlagom@users.noreply.github.com commit -qm "Website: copied from oyb-website ${sha:0:7}"
+          git push -q
+          echo "Copied ${sha:0:7}."
